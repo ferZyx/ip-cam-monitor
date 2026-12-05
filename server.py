@@ -166,6 +166,9 @@ YELLOW_BOX_TELEGRAM_QUEUE_SIZE = _env_int("YELLOW_BOX_TELEGRAM_QUEUE_SIZE", 20)
 # полностью замолкает; при 15 с картинка пропадала ~20 с, при 5 с — ~10 с.
 # Обычные паузы камеры — до ~2.5 с, поэтому 5 с не даёт ложных переподключений.
 RTSP_NO_FRAME_TIMEOUT_SEC = _env_int("RTSP_NO_FRAME_TIMEOUT_SEC", 5)
+# Как часто (сек) в деградированном режиме (RTSP sub / DVRIP snapshot, 640x720)
+# пробовать вернуться на RTSP main. 0 — не пробовать.
+RTSP_MAIN_RETRY_SEC = _env_int("RTSP_MAIN_RETRY_SEC", 60)
 
 # Remote upstream push (optional)
 REMOTE_PUSH_URL = os.getenv("REMOTE_PUSH_URL", "").strip()
@@ -550,29 +553,125 @@ def build_capture_params(read_timeout_sec: int = RTSP_NO_FRAME_TIMEOUT_SEC) -> l
     ]
 
 
+def open_rtsp_stream(ip: str, stream: int, label: str, quiet: bool = False):
+    """
+    Открывает RTSP-поток камеры и читает первый кадр.
+
+    Возвращает кортеж (cap, frame) или None, если поток не открылся или кадр
+    не читается. quiet=True — неудачи пишутся в debug (для фоновых проб,
+    которые повторяются часами и иначе засоряют лог).
+    """
+    url = build_rtsp_url(ip, stream)
+    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, build_capture_params())
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 10)
+    fail_log = log.debug if quiet else log.warning
+
+    if not cap.isOpened():
+        cap.release()
+        fail_log(f"  RTSP {label}: не удалось открыть")
+        return None
+
+    ret, frame = cap.read()
+    if not ret or frame is None:
+        cap.release()
+        fail_log(f"  RTSP {label}: открылся, но кадр не читается")
+        return None
+    return cap, frame
+
+
+def apply_rtsp_mode(label: str, frame) -> None:
+    """Записывает в состояние режим rtsp_<label> и разрешение по первому кадру."""
+    h, w = frame.shape[:2]
+    state.mode = f"rtsp_{label}"
+    state.resolution = f"{w}x{h}"
+    log.info(f"✓ RTSP {label} работает: {w}x{h}")
+
+
 def try_rtsp(ip: str) -> cv2.VideoCapture | None:
     """Пробует подключиться к RTSP. Main-stream первый — максимальное качество."""
     for stream, label in [(0, "main"), (1, "sub")]:
-        url = build_rtsp_url(ip, stream)
-        log.info(f"RTSP {label}: {url}")
-        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, build_capture_params())
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 10)
-
-        if cap.isOpened():
-            ret, frame = cap.read()
-            if ret and frame is not None:
-                h, w = frame.shape[:2]
-                state.mode = f"rtsp_{label}"
-                state.resolution = f"{w}x{h}"
-                log.info(f"✓ RTSP {label} работает: {w}x{h}")
-                return cap
-            cap.release()
-            log.warning(f"  RTSP {label}: открылся, но кадр не читается")
-        else:
-            cap.release()
-            log.warning(f"  RTSP {label}: не удалось открыть")
+        # Пароль в URL маскируем: логи контейнера живут долго и читаются кем угодно.
+        masked_url = build_rtsp_url(ip, stream).replace(
+            f"_password={CAMERA_PASS}_", "_password=***_"
+        )
+        log.info(f"RTSP {label}: {masked_url}")
+        opened = open_rtsp_stream(ip, stream, label)
+        if opened is not None:
+            cap, frame = opened
+            apply_rtsp_mode(label, frame)
+            return cap
 
     return None
+
+
+class MainStreamUpgrader:
+    """
+    Фоновая проба RTSP main-потока, пока захват идёт в деградированном режиме
+    (RTSP sub 640x720 или DVRIP snapshot 640x720).
+
+    Без неё сервер, однажды упав в fallback из-за разового сбоя main-потока,
+    оставался в низком качестве сутками: DVRIP-цикл выходит только после 10
+    ошибок подряд, а sub-поток — только при потере кадров. Проба идёт в
+    отдельном потоке, поэтому текущая картинка не замирает на время таймаутов
+    открытия RTSP.
+    """
+
+    def __init__(self, ip: str, interval_sec: float, opener=None, clock=time.monotonic):
+        """Готовит пробу: первая попытка — через interval_sec после создания."""
+        self._ip = ip
+        self._interval = interval_sec
+        self._opener = opener or (
+            lambda addr: open_rtsp_stream(addr, 0, "main", quiet=True)
+        )
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._result = None
+        self._closed = False
+        self._next_try = clock() + interval_sec
+
+    def _probe(self) -> None:
+        """Тело фонового потока: пытается открыть main и сохраняет результат."""
+        try:
+            opened = self._opener(self._ip)
+        except Exception as e:
+            log.debug(f"Проба RTSP main: ошибка {e}")
+            opened = None
+        with self._lock:
+            if opened is not None and self._closed:
+                # Цикл чтения уже завершился — открытый поток никому не нужен.
+                opened[0].release()
+                return
+            self._result = opened
+
+    def poll(self):
+        """
+        Вызывается из цикла захвата на каждой итерации.
+
+        Возвращает (cap, frame) открытого main-потока, если проба удалась;
+        иначе None. Новую пробу запускает не чаще раза в interval_sec.
+        """
+        if self._interval <= 0:
+            return None
+        with self._lock:
+            if self._result is not None:
+                result, self._result = self._result, None
+                return result
+        if self._thread is not None and self._thread.is_alive():
+            return None
+        if self._clock() >= self._next_try:
+            self._next_try = self._clock() + self._interval
+            self._thread = threading.Thread(target=self._probe, daemon=True)
+            self._thread.start()
+        return None
+
+    def close(self) -> None:
+        """Останавливает пробы и освобождает уже открытый, но не забранный поток."""
+        with self._lock:
+            self._closed = True
+            if self._result is not None:
+                self._result[0].release()
+                self._result = None
 
 
 # ─── Захват: DVRIP snapshot (fallback) ────────────────────────────────────────
@@ -581,7 +680,10 @@ def try_rtsp(ip: str) -> cv2.VideoCapture | None:
 def dvrip_snapshot_loop(ip: str):
     """
     Fallback: получаем кадры через DVRIP cam.snapshot().
-    ~4 fps, JPEG ~33KB. Работает всегда, когда камера доступна.
+    ~4 fps, JPEG ~33KB, 640x720. Работает всегда, когда камера доступна.
+
+    Возвращает (cap, frame) RTSP main-потока, если фоновая проба смогла его
+    открыть (тогда захват переключается на main), иначе None.
     """
     if (not HAS_DVRIP) or (DVRIPCam is None):
         log.error("python-dvr не установлен — DVRIP fallback невозможен")
@@ -603,9 +705,16 @@ def dvrip_snapshot_loop(ip: str):
     fps_counter = 0
     fps_timer = time.time()
     consecutive_errors = 0
+    upgrader = MainStreamUpgrader(ip, RTSP_MAIN_RETRY_SEC)
 
     try:
         while True:
+            # Main-поток снова доступен — выходим, чтобы переключиться на него.
+            upgraded = upgrader.poll()
+            if upgraded is not None:
+                log.info("RTSP main снова доступен — выход из DVRIP snapshot")
+                return upgraded
+
             try:
                 snap = cam.snapshot()
             except Exception as e:
@@ -648,17 +757,28 @@ def dvrip_snapshot_loop(ip: str):
                 fps_counter = 0
                 fps_timer = now
     finally:
+        upgrader.close()
         try:
             cam.close()
         except Exception:
             pass
+    return None
 
 
 # ─── Захват: RTSP цикл чтения ────────────────────────────────────────────────
 
 
-def rtsp_read_loop(cap: cv2.VideoCapture, remote_source_url: str | None = None):
-    """Читаем кадры из RTSP и кодируем в JPEG для раздачи."""
+def rtsp_read_loop(
+    cap: cv2.VideoCapture,
+    remote_source_url: str | None = None,
+    upgrader: "MainStreamUpgrader | None" = None,
+):
+    """
+    Читаем кадры из RTSP и кодируем в JPEG для раздачи.
+
+    Если передан upgrader (захват идёт с sub-потока), возвращает (cap, frame)
+    main-потока, как только он снова откроется; иначе None при потере потока.
+    """
     encode_params = [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
     fps_counter = 0
     fps_timer = time.time()
@@ -673,6 +793,13 @@ def rtsp_read_loop(cap: cv2.VideoCapture, remote_source_url: str | None = None):
 
     try:
         while True:
+            # Sub-поток: при доступности main переключаемся на него.
+            if upgrader is not None:
+                upgraded = upgrader.poll()
+                if upgraded is not None:
+                    log.info("RTSP main снова доступен — переключение с sub")
+                    return upgraded
+
             ret, frame = cap.read()
 
             if not ret or frame is None:
@@ -724,10 +851,50 @@ def rtsp_read_loop(cap: cv2.VideoCapture, remote_source_url: str | None = None):
                 fps_counter = 0
                 fps_timer = now
     finally:
+        if upgrader is not None:
+            upgrader.close()
         cap.release()
+    return None
 
 
 # ─── Главный цикл захвата ─────────────────────────────────────────────────────
+
+
+def run_rtsp_session(camera_ip: str, cap: cv2.VideoCapture) -> cv2.VideoCapture | None:
+    """
+    Запускает remote push (если включён) и цикл чтения уже открытого RTSP.
+
+    Возвращает открытый main-поток, если сессия шла с sub и main снова
+    стал доступен; иначе None (поток потерян — нужен полный переконнект).
+    """
+    remote_source_rtsp_url = None
+    if should_enable_push(REMOTE_PUSH_URL):
+        stream_idx = 1 if REMOTE_PUSH_STREAM_INDEX == 1 else 0
+        remote_source_rtsp_url = build_rtsp_url(camera_ip, stream_idx)
+        try:
+            remote_relay.ensure_running(remote_source_rtsp_url, REMOTE_PUSH_URL)
+            log.info(f"Remote push enabled -> {REMOTE_PUSH_URL}")
+        except FileNotFoundError:
+            log.error(
+                f"Remote push: ffmpeg not found ('{FFMPEG_BIN}'). Install ffmpeg or set FFMPEG_BIN"
+            )
+        except Exception as push_error:
+            log.warning(f"Remote push start failed: {push_error}")
+
+    # Пробуем вернуться на main только когда сейчас читаем sub.
+    upgrader = (
+        MainStreamUpgrader(camera_ip, RTSP_MAIN_RETRY_SEC)
+        if state.mode == "rtsp_sub"
+        else None
+    )
+    upgraded = rtsp_read_loop(
+        cap, remote_source_url=remote_source_rtsp_url, upgrader=upgrader
+    )
+    if upgraded is None:
+        return None
+    main_cap, frame = upgraded
+    apply_rtsp_mode("main", frame)
+    return main_cap
 
 
 def capture_loop():
@@ -756,28 +923,19 @@ def capture_loop():
             # 2. Попробовать RTSP
             cap = try_rtsp(camera_ip)
 
-            if cap is not None:
-                remote_source_rtsp_url = None
-                if should_enable_push(REMOTE_PUSH_URL):
-                    stream_idx = 1 if REMOTE_PUSH_STREAM_INDEX == 1 else 0
-                    remote_source_rtsp_url = build_rtsp_url(camera_ip, stream_idx)
-                    try:
-                        remote_relay.ensure_running(
-                            remote_source_rtsp_url, REMOTE_PUSH_URL
-                        )
-                        log.info(f"Remote push enabled -> {REMOTE_PUSH_URL}")
-                    except FileNotFoundError:
-                        log.error(
-                            f"Remote push: ffmpeg not found ('{FFMPEG_BIN}'). Install ffmpeg or set FFMPEG_BIN"
-                        )
-                    except Exception as push_error:
-                        log.warning(f"Remote push start failed: {push_error}")
-                rtsp_read_loop(cap, remote_source_url=remote_source_rtsp_url)
-            else:
-                # 3. Fallback на DVRIP
+            if cap is None:
+                # 3. Fallback на DVRIP; возвращает main-поток, если тот ожил
                 remote_relay.stop()
                 log.warning("RTSP недоступен — переход на DVRIP snapshot")
-                dvrip_snapshot_loop(camera_ip)
+                upgraded = dvrip_snapshot_loop(camera_ip)
+                if upgraded is not None:
+                    cap, frame = upgraded
+                    apply_rtsp_mode("main", frame)
+
+            # Чтение RTSP; сессия на sub может вернуть открытый main-поток —
+            # тогда сразу продолжаем уже с ним, без пересканирования сети.
+            while cap is not None:
+                cap = run_rtsp_session(camera_ip, cap)
 
         except Exception as e:
             log.error(f"Критическая ошибка: {e}")

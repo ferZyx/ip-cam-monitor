@@ -3,7 +3,9 @@
 Python-сервер для 24/7 просмотра IP-камеры Xiongmai в браузере плюс Telegram-тревоги.
 
 - `server.py` — Flask на 0.0.0.0:5050: поиск камеры (DVRIP 34567), RTSP через OpenCV
-  (сначала main 2304x2592 ~6.6fps, затем sub 640x720), fallback на DVRIP snapshot, раздача MJPEG `/stream`
+  (сначала main 2304x2592 ~6.6fps, затем sub 640x720), fallback на DVRIP snapshot (640x720). В деградированном режиме (sub/DVRIP) `MainStreamUpgrader`
+  раз в `RTSP_MAIN_RETRY_SEC` (60) фоново пробует main и переключается на него — раньше сервер
+  после разового сбоя main оставался в 640x720 сутками. Раздача MJPEG `/stream`
   (`?cam=full|top|bottom` — обрезка кадра), `/snapshot`, `/status`.
 - `yellow_box_detector.py` / `yellow_box_alerts.py` — детектор жёлтой рамки на последнем кадре +
   очередь Telegram с rate limit (`YELLOW_BOX_*`).
