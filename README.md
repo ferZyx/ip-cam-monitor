@@ -125,8 +125,28 @@ Yellow-box Telegram alerts (опционально):
 - `YELLOW_BOX_ALERT_MIN_INTERVAL_SEC` (`3` по умолчанию, минимальная пауза между постановкой тревог в очередь)
 - `YELLOW_BOX_MIN_CONFIDENCE` (`0.5` по умолчанию)
 - `YELLOW_BOX_DETECTION_MAX_WIDTH` (`640` по умолчанию, уменьшение кадра перед детекцией для экономии CPU)
-- `YELLOW_BOX_TELEGRAM_RATE_PER_MINUTE` (`20` по умолчанию, лимит отправки Telegram)
+- `YELLOW_BOX_TELEGRAM_RATE_PER_MINUTE` (`20` по умолчанию, лимит отправки Telegram; общий для жёлтой рамки и животных)
 - `YELLOW_BOX_TELEGRAM_QUEUE_SIZE` (`20` по умолчанию, bounded-очередь без Redis)
+
+Детекция животных YOLO (опционально, тревоги в ту же Telegram-очередь):
+
+- `ANIMAL_ALERT_ENABLED` (`0` по умолчанию) — включить детекцию.
+- `ANIMAL_MODEL_PATH` (`models/animals.onnx`) — ONNX-модель YOLO, экспорт см. `models/README.md`.
+- `ANIMAL_CLASSES` (пусто = `bird,cat,dog,horse,sheep,cow,bear`) — классы COCO через запятую; `person` тоже можно.
+- `ANIMAL_MIN_CONFIDENCE` (`0.5`) — порог уверенности; `ANIMAL_CLASS_MIN_CONFIDENCE` — свои пороги, например `bird:0.35`.
+- `ANIMAL_REGIONS` (`halves`) — детектировать верхнюю и нижнюю камеры отдельно (`full` — кадр целиком, дешевле, но мелкие объекты хуже).
+- `ANIMAL_CHECK_INTERVAL_SEC` (`1`) — как часто проверять последний кадр.
+- `ANIMAL_CONFIRM_HITS` / `ANIMAL_CONFIRM_WINDOW` (`2` / `3`) — класс должен найтись в 2 из 3 последних проверок.
+- `ANIMAL_ALERT_MIN_INTERVAL_SEC` (`120`) — пауза между тревогами по одному классу.
+- `ANIMAL_STATIC_AFTER_SEC` (`300`) — «животное», не сдвинувшееся столько секунд, считается предметом сцены и тревог не даёт; `0` — выключить.
+- `ANIMAL_MOTION_GATE` (`1`), `ANIMAL_MOTION_MIN_CHANGED` (`0.002`), `ANIMAL_MAX_IDLE_SEC` (`15`) — без движения в кадре сеть
+  не запускается (контрольная проверка раз в `ANIMAL_MAX_IDLE_SEC`).
+- `ANIMAL_THREADS` (`1`) — потоков onnxruntime; один поток не отнимает ядра у захвата видео.
+
+Как это работает: фоновый поток берёт последний кадр из памяти, делит его на две камеры и прогоняет каждую
+половину через YOLO (onnxruntime на CPU, без PyTorch, ~15–20 мс на половину для nano-модели). Подтверждённая
+находка уходит в Telegram фото с рамками и подписью вида «🐾 Обнаружено: кошка». Счётчики работы — в `/status`
+(`animal_detection`). Подбор модели и порогов по суточной записи камеры — скрипты `experiments/yolo_day_*.py`.
 
 Remote push (опционально, для просмотра вне дома):
 
