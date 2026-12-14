@@ -6,7 +6,9 @@ YOLO-детектором и ставит тревогу (фото с рамка
   1. подтверждение — класс должен найтись в confirm_hits из последних
      confirm_window проверок (один случайный кадр тревогу не вызывает);
   2. пауза между тревогами по каждому классу отдельно;
-  3. опциональный детектор движения — сеть не запускается на статичной сцене,
+  3. фильтр статичных объектов — то, что «животное» стоит на одном месте дольше
+     static_after_sec (пень, шина, камень), больше тревог не вызывает;
+  4. опциональный детектор движения — сеть не запускается на статичной сцене,
      что экономит CPU (раз в max_idle_sec проверка выполняется всё равно).
 """
 
@@ -58,6 +60,58 @@ class MotionGate:
         return moved
 
 
+def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
+    """IoU двух боксов (x1, y1, x2, y2)."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+class StaticObjectFilter:
+    """
+    Отсеивает детекции, которые долго стоят на одном месте.
+
+    Каждая детекция сопоставляется с ранее виденным объектом того же класса по IoU.
+    Если объект не сдвигался дольше static_after_sec — это, скорее всего, предмет
+    сцены, который модель путает с животным; такие детекции не вызывают тревог.
+    Объект забывается, если его не видно дольше forget_after_sec.
+    """
+
+    def __init__(self, static_after_sec: float = 300.0, forget_after_sec: float = 600.0, iou_threshold: float = 0.5):
+        """Создаёт пустой фильтр с порогами по времени и перекрытию."""
+        self.static_after_sec = float(static_after_sec)
+        self.forget_after_sec = float(forget_after_sec)
+        self.iou_threshold = float(iou_threshold)
+        self._objects: list[dict] = []
+
+    def update(self, detections: Sequence[Detection], now: float) -> list[Detection]:
+        """Обновляет известные объекты и возвращает только нестатичные детекции."""
+        self._objects = [o for o in self._objects if now - o["last_seen"] <= self.forget_after_sec]
+        moving: list[Detection] = []
+        for det in detections:
+            best, best_iou = None, 0.0
+            for obj in self._objects:
+                if obj["cls"] != det.class_name:
+                    continue
+                iou = box_iou(obj["box"], det.box)
+                if iou > best_iou:
+                    best, best_iou = obj, iou
+            if best is None or best_iou < self.iou_threshold:
+                best = {"cls": det.class_name, "box": det.box, "anchor": det.box, "first_seen": now}
+                self._objects.append(best)
+            best["box"] = det.box
+            best["last_seen"] = now
+            # Объект сдвинулся от места, где его впервые увидели, — отсчёт заново
+            if box_iou(best["anchor"], det.box) < self.iou_threshold:
+                best["anchor"] = det.box
+                best["first_seen"] = now
+            if now - best["first_seen"] < self.static_after_sec:
+                moving.append(det)
+        return moving
+
+
 def format_animal_alert_text(new_classes: Sequence[str], detections: Sequence[Detection]) -> str:
     """Формирует подпись Telegram: кто найден, с какой уверенностью и на какой камере."""
     lines = []
@@ -81,6 +135,7 @@ class AnimalFrameMonitor:
         alert_min_interval_sec: float = 120.0,
         motion_gate: MotionGate | None = None,
         max_idle_sec: float = 15.0,
+        static_filter: StaticObjectFilter | None = None,
         photo_quality: int = 85,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
@@ -96,6 +151,7 @@ class AnimalFrameMonitor:
         self._alert_min_interval_sec = max(0.0, float(alert_min_interval_sec))
         self._motion_gate = motion_gate
         self._max_idle_sec = float(max_idle_sec)
+        self._static_filter = static_filter
         self._photo_quality = int(photo_quality)
         self._clock = clock
         self._sleeper = sleeper
@@ -105,7 +161,7 @@ class AnimalFrameMonitor:
         self._last_alert_at: dict[str, float] = {}
         self._last_frame_count: int | None = None
         self._last_detect_at: float | None = None
-        self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "alerts": 0}
+        self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "static_objects": 0, "alerts": 0}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -167,6 +223,10 @@ class AnimalFrameMonitor:
         self._last_detect_at = now
         self.stats["inferences"] += 1
         detections = self._detector(image)
+        if self._static_filter is not None and detections:
+            moving = self._static_filter.update(detections, now)
+            self.stats["static_objects"] += len(detections) - len(moving)
+            detections = moving
         present = frozenset(d.class_name for d in detections)
         self._history.append(present)
         if not present:

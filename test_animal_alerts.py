@@ -3,7 +3,13 @@ import unittest
 import cv2
 import numpy as np
 
-from animal_alerts import AnimalFrameMonitor, MotionGate, format_animal_alert_text
+from animal_alerts import (
+    AnimalFrameMonitor,
+    MotionGate,
+    StaticObjectFilter,
+    box_iou,
+    format_animal_alert_text,
+)
 from animal_detector import Detection
 from yellow_box_alerts import FrameSnapshot
 
@@ -102,6 +108,52 @@ class AnimalFrameMonitorTests(unittest.TestCase):
         # Первая проверка (нет предыдущего кадра) + контрольная через 10 секунд
         self.assertEqual(len(calls), 2)
         self.assertEqual(monitor.stats["skipped_static"], 10)
+
+
+class StaticObjectFilterTests(unittest.TestCase):
+    """Проверяет отсев «вечных» детекций на одном месте."""
+
+    def test_object_in_same_place_becomes_static(self):
+        """Пень, который модель считает собакой, перестаёт проходить через 5 минут."""
+        filt = StaticObjectFilter(static_after_sec=300)
+        stump = Detection("dog", 0.6, (100, 100, 200, 180), "top")
+        self.assertEqual(filt.update([stump], 0), [stump])
+        self.assertEqual(filt.update([stump], 299), [stump])
+        self.assertEqual(filt.update([stump], 301), [])
+
+    def test_moving_animal_is_never_static(self):
+        """Кот, который ходит по двору, всё время проходит фильтр."""
+        filt = StaticObjectFilter(static_after_sec=10)
+        for t in range(0, 60, 2):
+            cat = Detection("cat", 0.8, (t * 20, 100, t * 20 + 60, 160), "top")
+            self.assertEqual(filt.update([cat], t), [cat])
+
+    def test_forgotten_object_starts_over(self):
+        """После долгого отсутствия объект на том же месте снова считается новым."""
+        filt = StaticObjectFilter(static_after_sec=300, forget_after_sec=600)
+        stump = Detection("dog", 0.6, (100, 100, 200, 180), "top")
+        filt.update([stump], 0)
+        self.assertEqual(filt.update([stump], 400), [])
+        self.assertEqual(filt.update([stump], 1100), [stump])
+
+    def test_monitor_does_not_alert_on_static_object_again(self):
+        """Статичный объект даёт одну тревогу, а не по одной на каждый cooldown."""
+        enqueued, clock = [], [0.0]
+        stump = Detection("dog", 0.6, (100, 100, 200, 180), "top")
+        monitor = make_monitor(
+            [[stump]] * 1000, clock, enqueued, alert_min_interval_sec=120,
+            static_filter=StaticObjectFilter(static_after_sec=300),
+        )
+        for _ in range(900):
+            monitor.run_once()
+            clock[0] += 1
+        self.assertEqual(len(enqueued), 3)  # 0 с, 120 с, 240 с — дальше объект статичный
+        self.assertGreater(monitor.stats["static_objects"], 0)
+
+    def test_box_iou(self):
+        """IoU одинаковых боксов 1, непересекающихся 0."""
+        self.assertEqual(box_iou((0, 0, 10, 10), (0, 0, 10, 10)), 1.0)
+        self.assertEqual(box_iou((0, 0, 10, 10), (20, 20, 30, 30)), 0.0)
 
 
 class MotionGateTests(unittest.TestCase):

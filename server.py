@@ -66,10 +66,14 @@ except ModuleNotFoundError:
 
 try:
     # When running as `py server.py` inside `stream_viewer/`
-    from animal_alerts import AnimalFrameMonitor, MotionGate
+    from animal_alerts import AnimalFrameMonitor, MotionGate, StaticObjectFilter
     from animal_detector import load_detector_safely, parse_classes
 except ModuleNotFoundError:
-    from stream_viewer.animal_alerts import AnimalFrameMonitor, MotionGate  # type: ignore
+    from stream_viewer.animal_alerts import (  # type: ignore
+        AnimalFrameMonitor,
+        MotionGate,
+        StaticObjectFilter,
+    )
     from stream_viewer.animal_detector import (  # type: ignore
         load_detector_safely,
         parse_classes,
@@ -190,6 +194,8 @@ ANIMAL_THREADS = _env_int("ANIMAL_THREADS", 1)
 ANIMAL_MOTION_GATE = _env_bool("ANIMAL_MOTION_GATE", default=True)
 ANIMAL_MOTION_MIN_CHANGED = _env_float("ANIMAL_MOTION_MIN_CHANGED", 0.002)
 ANIMAL_MAX_IDLE_SEC = _env_float("ANIMAL_MAX_IDLE_SEC", 15.0)
+# Детекция, не сдвигавшаяся дольше стольких секунд, — предмет сцены; 0 — фильтр выключен
+ANIMAL_STATIC_AFTER_SEC = _env_float("ANIMAL_STATIC_AFTER_SEC", 300.0)
 
 # RTSP stability
 # Сколько секунд без кадров ждать до переподключения. Камера по Wi-Fi иногда
@@ -1158,6 +1164,7 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
         alert_min_interval_sec=ANIMAL_ALERT_MIN_INTERVAL_SEC,
         motion_gate=motion_gate,
         max_idle_sec=ANIMAL_MAX_IDLE_SEC,
+        static_filter=StaticObjectFilter(ANIMAL_STATIC_AFTER_SEC) if ANIMAL_STATIC_AFTER_SEC > 0 else None,
         logger=log,
     )
     monitor.start()
