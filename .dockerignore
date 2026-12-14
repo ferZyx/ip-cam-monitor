@@ -27,3 +27,7 @@ experiments/
 # Windows-обвязка ноутбука
 *.bat
 *.ps1
+
+# Тяжёлая модель нативного сервиса детекции в образ не нужна
+models/animals_hq.onnx
+models/animals_hq.mlpackage

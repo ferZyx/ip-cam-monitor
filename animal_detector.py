@@ -190,6 +190,51 @@ def create_onnx_session(model_path: str, num_threads: int = 1, accelerator: str 
     return ort.InferenceSession(model_path, sess_options=options, providers=providers)
 
 
+class _ModelInput:
+    """Описание входа модели в стиле onnxruntime (имя и форма NCHW)."""
+
+    def __init__(self, name: str, shape: list):
+        """Запоминает имя и форму входа."""
+        self.name = name
+        self.shape = shape
+
+
+class CoreMLSession:
+    """
+    Обёртка над CoreML-моделью (.mlpackage) с интерфейсом, как у onnxruntime-сессии.
+
+    Считает на Neural Engine Mac (только нативно на macOS): yolo26x на 736x1280
+    ~65 мс на кадр при ~7 мс процессорного времени. Вход — RGB-картинка (ImageType).
+    """
+
+    def __init__(self, model_path: str, compute_units: str = "CPU_AND_NE"):
+        """Загружает модель; compute_units — CPU_AND_NE | CPU_AND_GPU | ALL | CPU_ONLY."""
+        import coremltools as ct  # импорт здесь: нужен только нативному сервису на Mac
+        from PIL import Image
+
+        self._image_cls = Image
+        self.model = ct.models.MLModel(model_path, compute_units=getattr(ct.ComputeUnit, compute_units))
+        model_input = self.model.get_spec().description.input[0]
+        image_type = model_input.type.imageType
+        self._inputs = [_ModelInput(model_input.name, [1, 3, int(image_type.height), int(image_type.width)])]
+
+    def get_inputs(self) -> list[_ModelInput]:
+        """Описание входа модели."""
+        return self._inputs
+
+    def run_rgb(self, rgb: np.ndarray) -> np.ndarray:
+        """Прогоняет RGB-картинку размера входа и возвращает первый выход модели."""
+        out = self.model.predict({self._inputs[0].name: self._image_cls.fromarray(np.ascontiguousarray(rgb))})
+        return np.asarray(next(iter(out.values())))
+
+
+def create_session(model_path: str, num_threads: int = 1, accelerator: str = "cpu"):
+    """Создаёт сессию по типу файла: .mlpackage — CoreML (Neural Engine), иначе onnxruntime."""
+    if str(model_path).rstrip("/").endswith((".mlpackage", ".mlmodel")):
+        return CoreMLSession(model_path, "CPU_AND_GPU" if accelerator == "gpu" else "CPU_AND_NE")
+    return create_onnx_session(model_path, num_threads, accelerator)
+
+
 class YoloOnnxDetector:
     """YOLO-детектор на onnxruntime: кадр → список Detection нужных классов."""
 
@@ -204,7 +249,7 @@ class YoloOnnxDetector:
         num_threads: int = 1,
         accelerator: str = "cpu",
         session=None,
-        session_factory: Callable[..., object] = create_onnx_session,
+        session_factory: Callable[..., object] = create_session,
     ):
         """
         Загружает модель. input_size=(h, w) нужен только для моделей с динамическим входом.
@@ -236,9 +281,13 @@ class YoloOnnxDetector:
     def detect_region(self, image: np.ndarray) -> list[tuple[int, float, float, float, float, float]]:
         """Прогоняет одну область через сеть; боксы в координатах этой области."""
         padded, scale, (pad_x, pad_y) = letterbox(image, self.input_hw)
-        # BGR → RGB, HWC → NCHW, 0..1
-        blob = np.ascontiguousarray(padded[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
-        output = self.session.run(None, {self.input_name: blob})[0]
+        if hasattr(self.session, "run_rgb"):
+            # CoreML принимает картинку целиком, нормализация внутри модели
+            output = self.session.run_rgb(padded[:, :, ::-1])
+        else:
+            # BGR → RGB, HWC → NCHW, 0..1
+            blob = np.ascontiguousarray(padded[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
+            output = self.session.run(None, {self.input_name: blob})[0]
         h, w = image.shape[:2]
         found = []
         for cls, conf, x1, y1, x2, y2 in parse_yolo_output(output, self._net_min_confidence, self.allowed_ids):

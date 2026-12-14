@@ -1,0 +1,9 @@
+# Нативный сервис детекции на Mac (detector_service.py, Neural Engine через CoreML).
+# Ставится в .venv на хосте, не в Docker-образ.
+flask>=3.0
+opencv-python>=4.8
+python-dotenv>=1.0
+numpy>=1.24
+coremltools>=8.1
+pillow>=10.0
+onnxruntime>=1.17

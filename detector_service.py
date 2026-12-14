@@ -1,18 +1,20 @@
 """
 Нативный сервис детекции для Mac: держит точную YOLO-модель на GPU/Neural Engine
-(onnxruntime + CoreML) и отвечает контейнеру на POST /detect.
+(CoreML) и отвечает контейнеру на POST /detect.
 
-Зачем: Docker на macOS не видит GPU, а точная модель (yolo26x на 1280) на CPU стоит
-~1 с на половину кадра. Через CoreML та же модель считается на GPU, а CPU тратит
-единицы миллисекунд. Контейнер шлёт уменьшенный до 1280 px кадр JPEG-ом
+Зачем: Docker на macOS не видит GPU/Neural Engine, а точная модель (yolo26x на 1280)
+на CPU стоит ~1 с на половину кадра. Через CoreML на Neural Engine та же модель
+считается за ~65 мс, а CPU тратит ~7 мс. Контейнер шлёт уменьшенный до 1280 px кадр JPEG-ом
 (animal_detector.RemoteDetector) и получает список детекций.
 
 Запуск (нативно, не в Docker):
   python detector_service.py
 Переменные окружения (.env):
-  DETECTOR_MODEL_PATH   — ONNX-модель (по умолчанию models/animals_hq.onnx)
+  DETECTOR_MODEL_PATH   — модель: .mlpackage (CoreML, Neural Engine — основной вариант)
+                          или .onnx (по умолчанию models/animals_hq.mlpackage)
   DETECTOR_HOST / DETECTOR_PORT — адрес (по умолчанию 127.0.0.1:5051)
-  DETECTOR_ACCELERATOR  — coreml (GPU/ANE) или cpu
+  DETECTOR_ACCELERATOR  — для .onnx: coreml (GPU через onnxruntime) или cpu;
+                          для .mlpackage: ne (Neural Engine, по умолчанию) или gpu
   DETECTOR_REGIONS      — halves | full
 """
 
@@ -112,8 +114,9 @@ def main() -> None:
     """Загружает модель и запускает HTTP-сервис."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    model_path = os.getenv("DETECTOR_MODEL_PATH", "models/animals_hq.onnx")
-    accelerator = os.getenv("DETECTOR_ACCELERATOR", "coreml").strip().lower()
+    model_path = os.getenv("DETECTOR_MODEL_PATH", "models/animals_hq.mlpackage")
+    default_accel = "ne" if model_path.rstrip("/").endswith(".mlpackage") else "coreml"
+    accelerator = os.getenv("DETECTOR_ACCELERATOR", default_accel).strip().lower()
     regions = os.getenv("DETECTOR_REGIONS", "halves").strip().lower()
     host = os.getenv("DETECTOR_HOST", "127.0.0.1")
     port = int(os.getenv("DETECTOR_PORT", "5051"))

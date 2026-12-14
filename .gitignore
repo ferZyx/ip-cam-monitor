@@ -33,3 +33,4 @@ desktop.ini
 
 # Модели детекции (экспортируются локально, см. models/README.md)
 models/*.onnx
+models/*.mlpackage

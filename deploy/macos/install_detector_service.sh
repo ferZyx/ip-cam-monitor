@@ -1,7 +1,7 @@
 #!/bin/bash
 # Устанавливает (или переустанавливает) launchd-агент нативного сервиса детекции.
 # Требования: .venv с зависимостями (pip install -r requirements.txt) и модель
-# models/animals_hq.onnx (см. models/README.md).
+# models/animals_hq.mlpackage (см. models/README.md).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -9,8 +9,8 @@ PLIST="$HOME/Library/LaunchAgents/com.ipcammonitor.detector.plist"
 
 # Проверки до установки: без модели или окружения агент будет бесконечно перезапускаться
 [ -x "$REPO/.venv/bin/python" ] || { echo "Нет $REPO/.venv — создайте окружение"; exit 1; }
-"$REPO/.venv/bin/python" -c "import onnxruntime, cv2, flask" || { echo "В .venv нет onnxruntime/opencv/flask"; exit 1; }
-[ -f "$REPO/${DETECTOR_MODEL_PATH:-models/animals_hq.onnx}" ] || { echo "Нет модели models/animals_hq.onnx"; exit 1; }
+"$REPO/.venv/bin/python" -c "import coremltools, PIL, cv2, flask" || { echo "В .venv нет coremltools/Pillow/opencv/flask"; exit 1; }
+[ -e "$REPO/${DETECTOR_MODEL_PATH:-models/animals_hq.mlpackage}" ] || { echo "Нет модели models/animals_hq.mlpackage"; exit 1; }
 
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 sed -e "s#__REPO__#$REPO#g" -e "s#__HOME__#$HOME#g" "$REPO/deploy/macos/com.ipcammonitor.detector.plist" > "$PLIST"
