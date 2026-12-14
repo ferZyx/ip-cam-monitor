@@ -13,8 +13,11 @@ Docker-образ оставался лёгким. Поддерживает об
 
 from __future__ import annotations
 
+import json
 import logging
-from dataclasses import dataclass
+import time
+import urllib.request
+from dataclasses import asdict, dataclass
 from typing import Callable, Iterable, Sequence
 
 import cv2
@@ -166,8 +169,13 @@ def parse_yolo_output(
     ]
 
 
-def create_onnx_session(model_path: str, num_threads: int = 1):
-    """Создаёт onnxruntime-сессию на CPU с ограничением числа потоков."""
+def create_onnx_session(model_path: str, num_threads: int = 1, accelerator: str = "cpu"):
+    """
+    Создаёт onnxruntime-сессию с ограничением числа потоков CPU.
+
+    accelerator="coreml" — считать на GPU/Neural Engine Mac через CoreML (только нативно
+    на macOS, в Docker недоступно); неподдержанные узлы графа остаются на CPU.
+    """
     import onnxruntime as ort  # импорт здесь: без детекции зависимость не нужна
 
     options = ort.SessionOptions()
@@ -176,7 +184,10 @@ def create_onnx_session(model_path: str, num_threads: int = 1):
     options.inter_op_num_threads = 1
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
+    providers: list = ["CPUExecutionProvider"]
+    if accelerator == "coreml":
+        providers = [("CoreMLExecutionProvider", {"MLComputeUnits": "ALL", "ModelFormat": "MLProgram"}), *providers]
+    return ort.InferenceSession(model_path, sess_options=options, providers=providers)
 
 
 class YoloOnnxDetector:
@@ -191,8 +202,9 @@ class YoloOnnxDetector:
         regions: str = "halves",
         input_size: tuple[int, int] | None = None,
         num_threads: int = 1,
+        accelerator: str = "cpu",
         session=None,
-        session_factory: Callable[[str, int], object] = create_onnx_session,
+        session_factory: Callable[..., object] = create_onnx_session,
     ):
         """
         Загружает модель. input_size=(h, w) нужен только для моделей с динамическим входом.
@@ -206,7 +218,7 @@ class YoloOnnxDetector:
         # Для сети берём минимальный порог из всех, финальный отбор — по классу
         self._net_min_confidence = min([self.min_confidence, *self.class_min_confidence.values()])
         self.regions = regions
-        self.session = session if session is not None else session_factory(model_path, num_threads)
+        self.session = session if session is not None else session_factory(model_path, num_threads, accelerator)
         model_input = self.session.get_inputs()[0]
         self.input_name = model_input.name
         shape = list(model_input.shape)
@@ -276,6 +288,94 @@ def draw_detections(bgr: np.ndarray, detections: Sequence[Detection]) -> np.ndar
         cv2.putText(out, label, (x1 + 2, ty - base - 2), cv2.FONT_HERSHEY_SIMPLEX, font_scale,
                     (255, 255, 255), thickness, cv2.LINE_AA)
     return out
+
+
+def detections_to_json(detections: Sequence[Detection]) -> list[dict]:
+    """Сериализует детекции для HTTP-ответа сервиса детекции."""
+    return [asdict(d) for d in detections]
+
+
+def detections_from_json(items: Sequence[dict], scale: float = 1.0) -> list[Detection]:
+    """Восстанавливает детекции из JSON, пересчитывая боксы с коэффициентом scale."""
+    return [
+        Detection(
+            class_name=str(i["class_name"]),
+            confidence=float(i["confidence"]),
+            box=tuple(int(round(v * scale)) for v in i["box"]),  # type: ignore[arg-type]
+            region=str(i["region"]),
+        )
+        for i in items
+    ]
+
+
+class RemoteDetector:
+    """
+    Детектор, который отправляет кадр во внешний сервис (detector_service.py).
+
+    Нужен, когда сервер крутится в Docker на Mac: GPU/Neural Engine доступны только
+    нативному процессу, а он может держать тяжёлую точную модель почти без нагрузки
+    на CPU. Кадр уменьшается до send_width и уходит JPEG-ом; боксы возвращаются в
+    координатах исходного кадра. При недоступности сервиса возвращает пустой список.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        classes: Sequence[str] = DEFAULT_ANIMAL_CLASSES,
+        min_confidence: float = 0.4,
+        class_min_confidence: dict[str, float] | None = None,
+        send_width: int = 1280,
+        timeout_sec: float = 5.0,
+        jpeg_quality: int = 92,
+        opener: Callable[..., object] = urllib.request.urlopen,
+        logger: logging.Logger | None = None,
+    ):
+        """url — адрес POST /detect сервиса детекции."""
+        self.url = url
+        self.classes = tuple(classes)
+        self.min_confidence = float(min_confidence)
+        self.class_min_confidence = dict(class_min_confidence or {})
+        self.send_width = int(send_width)
+        self.timeout_sec = float(timeout_sec)
+        self.jpeg_quality = int(jpeg_quality)
+        self._opener = opener
+        self._logger = logger or logging.getLogger(__name__)
+        self._last_error_log = 0.0
+        self.input_hw = ("remote", url)
+
+    def detect(self, bgr: np.ndarray) -> list[Detection]:
+        """Отправляет уменьшенный кадр в сервис и возвращает детекции в координатах кадра."""
+        if bgr is None:
+            return []
+        h, w = bgr.shape[:2]
+        scale = 1.0
+        image = bgr
+        if self.send_width > 0 and w > self.send_width:
+            scale = w / self.send_width
+            image = cv2.resize(bgr, (self.send_width, max(1, round(h / scale))), interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+        if not ok:
+            return []
+        params = json.dumps({
+            "classes": list(self.classes),
+            "min_confidence": self.min_confidence,
+            "class_min_confidence": self.class_min_confidence,
+        })
+        request = urllib.request.Request(
+            self.url, data=encoded.tobytes(), method="POST",
+            headers={"Content-Type": "image/jpeg", "X-Detect-Params": params},
+        )
+        try:
+            with self._opener(request, timeout=self.timeout_sec) as response:  # type: ignore[attr-defined]
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            # Сервис недоступен — не роняем монитор, пишем в лог не чаще раза в минуту
+            now = time.monotonic()
+            if now - self._last_error_log >= 60:
+                self._last_error_log = now
+                self._logger.warning(f"Сервис детекции {self.url} недоступен: {exc}")
+            return []
+        return detections_from_json(payload.get("detections", []), scale)
 
 
 def load_detector_safely(logger: logging.Logger | None = None, **kwargs) -> YoloOnnxDetector | None:

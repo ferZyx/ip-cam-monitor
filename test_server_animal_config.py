@@ -21,6 +21,16 @@ class ServerAnimalConfigTests(unittest.TestCase):
         with mock.patch.object(server, "ANIMAL_MODEL_PATH", "/nonexistent/model.onnx"):
             self.assertIsNone(server.start_animal_alerts(queue))
 
+    def test_remote_detector_is_used_when_url_set(self):
+        """С ANIMAL_DETECTOR_URL монитор работает через сервис, без локальной модели."""
+        queue = mock.Mock()
+        with mock.patch.object(server, "ANIMAL_DETECTOR_URL", "http://127.0.0.1:1/detect"), \
+                mock.patch.object(server.AnimalFrameMonitor, "start") as start:
+            monitor = server.start_animal_alerts(queue)
+        self.assertIsNotNone(monitor)
+        start.assert_called_once()
+        self.assertIsInstance(monitor._detector.__self__, server.RemoteDetector)
+
     def test_unknown_class_disables_detection(self):
         """Опечатка в ANIMAL_CLASSES выключает детекцию с предупреждением, а не роняет сервер."""
         with mock.patch.object(server, "ANIMAL_CLASSES", "cat,unicorn"):

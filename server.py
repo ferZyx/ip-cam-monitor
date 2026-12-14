@@ -67,7 +67,7 @@ except ModuleNotFoundError:
 try:
     # When running as `py server.py` inside `stream_viewer/`
     from animal_alerts import AnimalFrameMonitor, MotionGate, StaticObjectFilter
-    from animal_detector import load_detector_safely, parse_classes
+    from animal_detector import RemoteDetector, load_detector_safely, parse_classes
 except ModuleNotFoundError:
     from stream_viewer.animal_alerts import (  # type: ignore
         AnimalFrameMonitor,
@@ -75,6 +75,7 @@ except ModuleNotFoundError:
         StaticObjectFilter,
     )
     from stream_viewer.animal_detector import (  # type: ignore
+        RemoteDetector,
         load_detector_safely,
         parse_classes,
     )
@@ -179,6 +180,9 @@ YELLOW_BOX_TELEGRAM_QUEUE_SIZE = _env_int("YELLOW_BOX_TELEGRAM_QUEUE_SIZE", 20)
 # Детекция животных YOLO (ONNX) с тревогами в ту же Telegram-очередь (optional)
 ANIMAL_ALERT_ENABLED = _env_bool("ANIMAL_ALERT_ENABLED", default=False)
 ANIMAL_MODEL_PATH = os.getenv("ANIMAL_MODEL_PATH", "models/animals.onnx").strip()
+# Адрес нативного сервиса детекции (detector_service.py на GPU Mac), например
+# http://host.docker.internal:5051/detect. Пусто — локальная ONNX-модель на CPU.
+ANIMAL_DETECTOR_URL = os.getenv("ANIMAL_DETECTOR_URL", "").strip()
 ANIMAL_CLASSES = os.getenv("ANIMAL_CLASSES", "").strip() or None
 ANIMAL_MIN_CONFIDENCE = _env_float("ANIMAL_MIN_CONFIDENCE", 0.5)
 # Свои пороги для классов: "bird:0.35,dog:0.6"
@@ -1141,15 +1145,26 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
         log.warning(f"Детекция животных выключена: {exc}")
         return None
 
-    detector = load_detector_safely(
-        logger=log,
-        model_path=ANIMAL_MODEL_PATH,
-        classes=classes,
-        min_confidence=ANIMAL_MIN_CONFIDENCE,
-        class_min_confidence=parse_class_thresholds(ANIMAL_CLASS_MIN_CONFIDENCE),
-        regions=ANIMAL_REGIONS,
-        num_threads=ANIMAL_THREADS,
-    )
+    class_thresholds = parse_class_thresholds(ANIMAL_CLASS_MIN_CONFIDENCE)
+    if ANIMAL_DETECTOR_URL:
+        # Точная модель во внешнем нативном сервисе (GPU Mac), здесь только отправка кадра
+        detector = RemoteDetector(
+            ANIMAL_DETECTOR_URL,
+            classes=classes,
+            min_confidence=ANIMAL_MIN_CONFIDENCE,
+            class_min_confidence=class_thresholds,
+            logger=log,
+        )
+    else:
+        detector = load_detector_safely(
+            logger=log,
+            model_path=ANIMAL_MODEL_PATH,
+            classes=classes,
+            min_confidence=ANIMAL_MIN_CONFIDENCE,
+            class_min_confidence=class_thresholds,
+            regions=ANIMAL_REGIONS,
+            num_threads=ANIMAL_THREADS,
+        )
     if detector is None:
         return None
 
@@ -1172,7 +1187,7 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
 
     log.info(
         "Animal alerts enabled "
-        f"(model={ANIMAL_MODEL_PATH}, input={detector.input_hw}, classes={','.join(classes)}, "
+        f"(model={ANIMAL_DETECTOR_URL or ANIMAL_MODEL_PATH}, input={detector.input_hw}, classes={','.join(classes)}, "
         f"min_conf={ANIMAL_MIN_CONFIDENCE}, regions={ANIMAL_REGIONS}, check={ANIMAL_CHECK_INTERVAL_SEC}s, "
         f"confirm={ANIMAL_CONFIRM_HITS}/{ANIMAL_CONFIRM_WINDOW}, motion_gate={ANIMAL_MOTION_GATE})"
     )
