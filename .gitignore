@@ -30,3 +30,6 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Модели детекции (экспортируются локально, см. models/README.md)
+models/*.onnx

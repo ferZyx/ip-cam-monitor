@@ -1,4 +1,5 @@
-# Образ сервера IP-камеры: захват RTSP, MJPEG-раздача, yellow-box тревоги в Telegram.
+# Образ сервера IP-камеры: захват RTSP, MJPEG-раздача, тревоги в Telegram
+# (жёлтая рамка камеры и YOLO-детекция животных).
 # Собирается под архитектуру хоста (на Mac mini M4 — linux/arm64).
 FROM python:3.12-slim
 
@@ -25,7 +26,10 @@ COPY requirements-docker.txt .
 RUN pip install -r requirements-docker.txt
 
 # Только runtime-файлы; тесты, эксперименты и .env отсекает .dockerignore
-COPY server.py stream_push.py telegram_sender.py yellow_box_alerts.py yellow_box_detector.py index.html ./
+COPY server.py stream_push.py telegram_sender.py yellow_box_alerts.py yellow_box_detector.py \
+     animal_detector.py animal_alerts.py index.html ./
+# ONNX-модель детекции животных (экспортируется локально, см. models/README.md)
+COPY models/ ./models/
 
 # Не запускаем сервер от root
 RUN useradd --create-home --uid 1000 app
