@@ -2,11 +2,13 @@
 Фоновый монитор животных: берёт последний кадр камеры, ищет животных
 YOLO-детектором и ставит тревогу (фото с рамками) в общую Telegram-очередь.
 
-Ложные срабатывания гасятся тремя механизмами:
-  1. подтверждение — объект класса должен найтись в confirm_hits из последних
+Ложные срабатывания гасятся несколькими механизмами:
+  1. подтверждение — животное должно найтись в confirm_hits из последних
      confirm_window проверок рядом с тем же местом (один случайный кадр и
-     снежинки в ИК-подсветке, каждый раз в новом месте, тревогу не вызывают);
-  2. пауза между тревогами по каждому классу отдельно;
+     снежинки в ИК-подсветке, каждый раз в новом месте, тревогу не вызывают).
+     Класс при подтверждении не важен: модель путает кошку с собакой между
+     кадрами, поэтому подпись выбирается голосованием по всем подтверждениям;
+  2. общая пауза между тревогами (одна кошка не даст серию сообщений);
   3. фильтр статичных объектов — то, что «животное» стоит на одном месте дольше
      static_after_sec (пень, шина, камень), больше тревог не вызывает;
   4. опциональный детектор движения — сеть не запускается на статичной сцене,
@@ -128,13 +130,11 @@ def boxes_near(a: Sequence[float], b: Sequence[float], factor: float = 1.5) -> b
     return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5 <= factor * size
 
 
-def format_animal_alert_text(new_classes: Sequence[str], detections: Sequence[Detection]) -> str:
+def format_animal_alert_text(detections: Sequence[Detection]) -> str:
     """Формирует подпись Telegram: кто найден, с какой уверенностью и на какой камере."""
-    lines = []
-    for det in detections:
-        lines.append(f"• {det.ru_name} {det.confidence:.2f} ({REGION_RU.get(det.region, det.region)})")
-    ru_new = ", ".join(dict.fromkeys(d.ru_name for d in detections if d.class_name in new_classes))
-    return f"🐾 Обнаружено: {ru_new}\n" + "\n".join(lines)
+    lines = [f"• {d.ru_name} {d.confidence:.2f} ({REGION_RU.get(d.region, d.region)})" for d in detections]
+    names = ", ".join(dict.fromkeys(d.ru_name for d in detections))
+    return f"🐾 Обнаружено: {names}\n" + "\n".join(lines)
 
 
 class AnimalFrameMonitor:
@@ -174,7 +174,7 @@ class AnimalFrameMonitor:
         self._logger = logger or logging.getLogger(__name__)
         # История последних проверок: детекции каждой проверки (пусто — ничего или пропуск)
         self._history: deque[tuple[Detection, ...]] = deque(maxlen=self._confirm_window)
-        self._last_alert_at: dict[str, float] = {}
+        self._last_alert_at: float | None = None
         self._last_frame_count: int | None = None
         self._last_detect_at: float | None = None
         self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "static_objects": 0, "alerts": 0}
@@ -218,13 +218,26 @@ class AnimalFrameMonitor:
             return True
         return self._last_detect_at is None or now - self._last_detect_at >= self._max_idle_sec
 
-    def _is_confirmed(self, det: Detection) -> bool:
-        """Считает проверки из окна, где рядом с det был объект того же класса."""
-        hits = sum(
-            any(p.class_name == det.class_name and boxes_near(p.box, det.box) for p in past)
-            for past in self._history
-        )
-        return hits >= self._confirm_hits
+    def _confirm(self, det: Detection) -> Detection | None:
+        """
+        Подтверждает детекцию по истории проверок.
+
+        Считает проверки окна, где рядом с det было любое животное. Если их не меньше
+        confirm_hits — возвращает det с классом, набравшим наибольшую суммарную
+        уверенность рядом (кошка 0.8 + собака 0.3 → кошка), иначе None.
+        """
+        votes: dict[str, float] = {}
+        hits = 0
+        for past in self._history:
+            near = [p for p in past if boxes_near(p.box, det.box)]
+            if near:
+                hits += 1
+            for p in near:
+                votes[p.class_name] = votes.get(p.class_name, 0.0) + p.confidence
+        if hits < self._confirm_hits:
+            return None
+        best = max(votes, key=votes.get) if votes else det.class_name
+        return Detection(best, det.confidence, det.box, det.region)
 
     def run_once(self) -> bool:
         """Проверяет один новый кадр; True, если тревога поставлена в очередь."""
@@ -255,25 +268,22 @@ class AnimalFrameMonitor:
         if not detections:
             return False
 
-        # Подтверждение: объект того же класса рядом с тем же местом в confirm_hits
-        # из последних confirm_window проверок (текущая проверка тоже считается)
-        confirmed = sorted({d.class_name for d in detections if self._is_confirmed(d)})
-        ready = [
-            c for c in confirmed
-            if c not in self._last_alert_at or now - self._last_alert_at[c] >= self._alert_min_interval_sec
-        ]
-        if not ready:
+        # Подтверждение: животное рядом с тем же местом в confirm_hits из последних
+        # confirm_window проверок (текущая проверка тоже считается)
+        confirmed = [c for c in (self._confirm(d) for d in detections) if c is not None]
+        if not confirmed:
+            return False
+        if self._last_alert_at is not None and now - self._last_alert_at < self._alert_min_interval_sec:
             return False
 
-        photo = draw_detections(image, detections)
+        photo = draw_detections(image, confirmed)
         ok, encoded = cv2.imencode(".jpg", photo, [cv2.IMWRITE_JPEG_QUALITY, self._photo_quality])
         if not ok:
             return False
-        alert = TelegramAlert(text=format_animal_alert_text(ready, detections), photo_bytes=encoded.tobytes())
+        alert = TelegramAlert(text=format_animal_alert_text(confirmed), photo_bytes=encoded.tobytes())
         if self._alert_queue(alert) is False:
             return False
-        for c in ready:
-            self._last_alert_at[c] = now
+        self._last_alert_at = now
         self.stats["alerts"] += 1
-        self._logger.info(f"Animal alert: {', '.join(sorted(ready))}")
+        self._logger.info(f"Animal alert: {', '.join(d.class_name for d in confirmed)}")
         return True

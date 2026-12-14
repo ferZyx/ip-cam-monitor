@@ -78,23 +78,28 @@ class AnimalFrameMonitorTests(unittest.TestCase):
         self.assertFalse(monitor.run_once())
         self.assertTrue(monitor.run_once())
 
-    def test_cooldown_is_per_class(self):
-        """Кот после тревоги молчит паузу, но новая птица сообщается сразу."""
+    def test_cooldown_is_shared_between_classes(self):
+        """После тревоги о коте пауза действует на все классы, потом тревога снова возможна."""
         enqueued, clock = [], [100.0]
-        monitor = make_monitor(
-            [[CAT], [CAT], [CAT], [CAT, BIRD], [CAT, BIRD]], clock, enqueued, alert_min_interval_sec=60
-        )
+        monitor = make_monitor([[CAT], [CAT], [CAT, BIRD], [CAT, BIRD]], clock, enqueued, alert_min_interval_sec=60)
         results = []
-        for _ in range(5):
+        for _ in range(4):
             results.append(monitor.run_once())
             clock[0] += 1
-        self.assertEqual(results, [False, True, False, False, True])
-        self.assertIn("птица", enqueued[1].text.splitlines()[0])
-        self.assertNotIn("кошка", enqueued[1].text.splitlines()[0])
+        self.assertEqual(results, [False, True, False, False])
 
         clock[0] += 120
         monitor._detector = lambda image: [CAT]
         self.assertTrue(monitor.run_once())
+
+    def test_class_flicker_confirms_with_voted_label(self):
+        """Кошка, которую модель в одном кадре назвала собакой, подтверждается как кошка."""
+        enqueued, clock = [], [100.0]
+        dog_same_place = Detection("dog", 0.3, CAT.box, "top")
+        monitor = make_monitor([[CAT], [dog_same_place]], clock, enqueued)
+        self.assertFalse(monitor.run_once())
+        self.assertTrue(monitor.run_once())
+        self.assertTrue(enqueued[0].text.startswith("🐾 Обнаружено: кошка"))
 
     def test_same_frame_is_checked_once(self):
         """Повтор того же номера кадра не запускает детекцию."""
@@ -164,7 +169,7 @@ class StaticObjectFilterTests(unittest.TestCase):
         for _ in range(900):
             monitor.run_once()
             clock[0] += 1
-        self.assertEqual(len(enqueued), 3)  # 0 с, 120 с, 240 с — дальше объект статичный
+        self.assertEqual(len(enqueued), 3)  # 1 с, 121 с, 241 с — дальше объект статичный
         self.assertGreater(monitor.stats["static_objects"], 0)
 
     def test_box_iou(self):
@@ -190,10 +195,10 @@ class MotionGateTests(unittest.TestCase):
 class AlertTextTests(unittest.TestCase):
     """Проверяет подпись тревоги."""
 
-    def test_text_lists_new_classes_and_all_detections(self):
-        """В заголовке новые классы, ниже все находки с камерой."""
-        text = format_animal_alert_text(["bird"], [CAT, BIRD])
-        self.assertTrue(text.startswith("🐾 Обнаружено: птица"))
+    def test_text_lists_all_detections(self):
+        """В заголовке все найденные классы, ниже находки с камерой."""
+        text = format_animal_alert_text([CAT, BIRD])
+        self.assertTrue(text.startswith("🐾 Обнаружено: кошка, птица"))
         self.assertIn("кошка 0.82 (верхняя камера)", text)
         self.assertIn("птица 0.55 (нижняя камера)", text)
 

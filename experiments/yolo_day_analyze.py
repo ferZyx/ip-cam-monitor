@@ -94,12 +94,20 @@ def build_events(rows: list[dict], min_conf: float = 0.25, max_gap_sec: float = 
     return events
 
 
-def decode_keyframes(date: str, name: str, wanted: set[int]) -> dict[int, np.ndarray]:
-    """Декодирует нужные опорные кадры файла записи."""
+def decode_keyframes(date: str, name: str, wanted: set[int], every: int = 0) -> dict[int, np.ndarray]:
+    """
+    Декодирует нужные кадры файла записи.
+
+    every=0 — k это номер опорного кадра (yolo_day_scan); every=N — номер каждого N-го
+    кадра (плотные прогоны 1 кадр/с).
+    """
     path = OUT / "sd_records" / date / name
+    if every:
+        args = ["-threads", "4", "-f", "hevc", "-i", str(path), "-vf", f"select=not(mod(n\\,{every}))"]
+    else:
+        args = ["-f", "hevc", "-skip_frame", "nokey", "-i", str(path)]
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-f", "hevc", "-skip_frame", "nokey", "-i", str(path), "-vsync", "0",
-         "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        ["ffmpeg", "-v", "error", *args, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
         stdout=subprocess.PIPE,
     )
     size = FRAME_W * FRAME_H * 3
@@ -153,7 +161,7 @@ def cmd_events(run: str) -> None:
         by_file[(fr["date"], fr["file"])].add(fr["k"])
     tiles = {}
     for (date, name), ks in by_file.items():
-        frames = decode_keyframes(date, name, ks)
+        frames = decode_keyframes(date, name, ks, every=12 if run.startswith("dense") else 0)
         for ev in events:
             fr = ev["_frame"]
             if (fr["date"], fr["file"]) != (date, name) or fr["k"] not in frames:
@@ -232,14 +240,12 @@ def simulate(rows, model, thresholds, confirm_hits, confirm_window, cooldown_sec
                 dets = static.update(dets, r["t"])
             history.append(tuple(dets))
             window = history[-confirm_window:]
-            confirmed = {
-                d.class_name for d in dets
-                if sum(any(p.class_name == d.class_name and boxes_near(p.box, d.box) for p in past) for past in window) >= confirm_hits
-            }
-            ready = [c for c in confirmed if c not in last_alert or r["t"] - last_alert[c] >= cooldown_sec]
+            # Как в AnimalFrameMonitor: подтверждение по месту без учёта класса, общая пауза
+            confirmed = [d.class_name for d in dets
+                         if sum(any(boxes_near(p.box, d.box) for p in past) for past in window) >= confirm_hits]
+            ready = confirmed if confirmed and ("any" not in last_alert or r["t"] - last_alert["any"] >= cooldown_sec) else []
             if ready:
-                for c in ready:
-                    last_alert[c] = r["t"]
+                last_alert["any"] = r["t"]
                 alerts.append({"t": r["t"], "half": half, "classes": ready})
     return alerts, inferences
 
