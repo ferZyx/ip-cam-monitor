@@ -117,6 +117,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="Скачать не больше N файлов (0 — все)")
     parser.add_argument("--shard", default="0/1", help="k/n — взять каждый n-й файл со сдвигом k (параллельные процессы)")
     parser.add_argument("--retries", type=int, default=8, help="Попыток на файл при обрывах связи")
+    parser.add_argument("--reverse", action="store_true", help="Качать с конца списка (второй процесс навстречу первому)")
     args = parser.parse_args()
 
     ip = server.discover_camera()
@@ -132,6 +133,8 @@ def main() -> None:
     # Шардирование: несколько процессов качают разные файлы по отдельным сессиям
     shard_k, shard_n = (int(x) for x in args.shard.split("/"))
     records = [r for r in records[shard_k::shard_n] if not target_for(r).exists()]
+    if args.reverse:
+        records.reverse()
     if args.limit:
         records = records[: args.limit]
     print(f"К скачиванию: {len(records)} файлов", flush=True)
@@ -142,7 +145,8 @@ def main() -> None:
         for i, rec in enumerate(records, 1):
             target = target_for(rec)
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
+            # Файл уже есть или его прямо сейчас качает другой процесс
+            if target.exists() or target.with_suffix(target.suffix + ".part").exists():
                 continue
             for attempt in range(1, args.retries + 1):
                 t0 = time.monotonic()
