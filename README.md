@@ -165,12 +165,16 @@ Docker на macOS не видит GPU и Neural Engine, поэтому точн�
 Установка на Mac mini:
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/pip install -r requirements-detector.txt
-# модель models/animals_hq.mlpackage — см. models/README.md
+# нужен python3.12 (Homebrew) и модель models/animals_hq.mlpackage — см. models/README.md
 deploy/macos/install_detector_service.sh
 curl http://127.0.0.1:5051/health
 ```
+
+Скрипт копирует код сервиса, модель и окружение (`requirements-detector.txt`) в
+`~/Library/Application Support/ip-cam-detector` и ставит launchd-агент `com.ipcammonitor.detector`
+(автозапуск, перезапуск при падении). Из `~/Documents` launchd-процесс без отдельного разрешения macOS
+читать не может и зависает на старте, поэтому рабочая копия лежит вне репозитория: после правок
+`detector_service.py`/`animal_detector.py` или модели запусти скрипт ещё раз.
 
 Затем в `.env`: `ANIMAL_ALERT_ENABLED=1`, `ANIMAL_DETECTOR_URL=http://host.docker.internal:5051/detect`,
 и `docker compose up -d --build`. Лог сервиса: `~/Library/Logs/ip-cam-detector.log`.

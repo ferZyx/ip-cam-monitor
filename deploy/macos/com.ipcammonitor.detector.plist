@@ -1,18 +1,25 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Нативный сервис детекции животных (GPU Mac через CoreML) для контейнера ip-cam-monitor.
-     Шаблон: __REPO__ заменяет install_detector_service.sh. -->
+<!-- Нативный сервис детекции животных (Neural Engine через CoreML) для контейнера ip-cam-monitor.
+     Шаблон: __APP__ и __HOME__ заменяет install_detector_service.sh. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>com.ipcammonitor.detector</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__REPO__/.venv/bin/python</string>
-        <string>__REPO__/detector_service.py</string>
+        <string>__APP__/venv/bin/python</string>
+        <string>__APP__/detector_service.py</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__REPO__</string>
+    <string>__APP__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DETECTOR_MODEL_PATH</key>
+        <string>__APP__/models/animals_hq.mlpackage</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -20,8 +27,6 @@
     <!-- Не перезапускать чаще раза в 10 секунд, если сервис падает сразу -->
     <key>ThrottleInterval</key>
     <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
     <key>StandardOutPath</key>
     <string>__HOME__/Library/Logs/ip-cam-detector.log</string>
     <key>StandardErrorPath</key>
