@@ -60,4 +60,6 @@ Chrome Remote Desktop (`remoting_network`) при активной сессии 
   H.264 через MediaMTX/WebRTC с транскодом HEVC→H.264.
 - Сеть на 2026-11-21: Mac mini 192.168.100.13, камера 192.168.100.9.
 
+Нативный сервис детекции животных на Neural Engine (launchd-агент рядом с контейнером): [[animal_detection]].
+
 Обзор проекта: [[project_overview]].
