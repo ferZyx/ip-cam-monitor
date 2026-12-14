@@ -39,7 +39,17 @@ class ServerTelegramModeTests(unittest.TestCase):
         self.assertIn("RateLimitedTelegramQueue", src)
         self.assertIn("YellowBoxFrameMonitor", src)
         self.assertIn("FrameSnapshot", src)
-        self.assertIn("start_yellow_box_alerts()", src)
+        self.assertIn("start_alerts()", src)
+        self.assertIn("start_yellow_box_alerts(telegram_queue)", src)
+
+    def test_server_starts_animal_alerts_in_shared_queue(self):
+        """Проверяет, что детекция животных пишет в ту же Telegram-очередь."""
+        src = Path(__file__).with_name("server.py").read_text(encoding="utf-8")
+
+        self.assertIn("ANIMAL_ALERT_ENABLED", src)
+        self.assertIn("AnimalFrameMonitor", src)
+        self.assertIn("start_animal_alerts(telegram_queue)", src)
+        self.assertIn("alert_queue=telegram_queue.enqueue_alert", src)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,17 @@ except ModuleNotFoundError:
     )
 
 try:
+    # When running as `py server.py` inside `stream_viewer/`
+    from animal_alerts import AnimalFrameMonitor, MotionGate
+    from animal_detector import load_detector_safely, parse_classes
+except ModuleNotFoundError:
+    from stream_viewer.animal_alerts import AnimalFrameMonitor, MotionGate  # type: ignore
+    from stream_viewer.animal_detector import (  # type: ignore
+        load_detector_safely,
+        parse_classes,
+    )
+
+try:
     import cv2
 except ImportError:
     print("opencv-python не установлен. Выполните: pip install opencv-python")
@@ -160,6 +171,25 @@ YELLOW_BOX_TELEGRAM_RATE_PER_MINUTE = _env_int(
     20,
 )
 YELLOW_BOX_TELEGRAM_QUEUE_SIZE = _env_int("YELLOW_BOX_TELEGRAM_QUEUE_SIZE", 20)
+
+# Детекция животных YOLO (ONNX) с тревогами в ту же Telegram-очередь (optional)
+ANIMAL_ALERT_ENABLED = _env_bool("ANIMAL_ALERT_ENABLED", default=False)
+ANIMAL_MODEL_PATH = os.getenv("ANIMAL_MODEL_PATH", "models/animals.onnx").strip()
+ANIMAL_CLASSES = os.getenv("ANIMAL_CLASSES", "").strip() or None
+ANIMAL_MIN_CONFIDENCE = _env_float("ANIMAL_MIN_CONFIDENCE", 0.5)
+# Свои пороги для классов: "bird:0.35,dog:0.6"
+ANIMAL_CLASS_MIN_CONFIDENCE = os.getenv("ANIMAL_CLASS_MIN_CONFIDENCE", "").strip()
+# halves — детектировать верхнюю и нижнюю камеры отдельно (точнее), full — кадр целиком
+ANIMAL_REGIONS = os.getenv("ANIMAL_REGIONS", "halves").strip().lower() or "halves"
+ANIMAL_CHECK_INTERVAL_SEC = _env_float("ANIMAL_CHECK_INTERVAL_SEC", 1.0)
+ANIMAL_CONFIRM_HITS = _env_int("ANIMAL_CONFIRM_HITS", 2)
+ANIMAL_CONFIRM_WINDOW = _env_int("ANIMAL_CONFIRM_WINDOW", 3)
+ANIMAL_ALERT_MIN_INTERVAL_SEC = _env_float("ANIMAL_ALERT_MIN_INTERVAL_SEC", 120.0)
+ANIMAL_THREADS = _env_int("ANIMAL_THREADS", 1)
+# Детектор движения: без движения сеть не запускается (экономия CPU)
+ANIMAL_MOTION_GATE = _env_bool("ANIMAL_MOTION_GATE", default=True)
+ANIMAL_MOTION_MIN_CHANGED = _env_float("ANIMAL_MOTION_MIN_CHANGED", 0.002)
+ANIMAL_MAX_IDLE_SEC = _env_float("ANIMAL_MAX_IDLE_SEC", 15.0)
 
 # RTSP stability
 # Сколько секунд без кадров ждать до переподключения. Камера по Wi-Fi иногда
@@ -354,6 +384,7 @@ class CameraState:
             "remote_push_enabled": relay_status["enabled"],
             "remote_push_running": relay_status["running"],
             "remote_push_target": relay_status["target"],
+            "animal_detection": dict(_animal_monitor.stats) if _animal_monitor else None,
         }
 
 
@@ -1019,6 +1050,10 @@ def send_telegram(text: str, photo_bytes: bytes | None = None):
 # ─── Yellow-box Telegram alerts ───────────────────────────────────────────────
 
 
+# Монитор животных (если запущен) — его счётчики отдаются в /status
+_animal_monitor: "AnimalFrameMonitor | None" = None
+
+
 def get_latest_frame_snapshot() -> FrameSnapshot | None:
     """Возвращает последний кадр камеры для фоновых детекторов (рамка, животные)."""
     with state.lock:
@@ -1042,14 +1077,33 @@ def should_enable_yellow_box_alerts() -> bool:
     )
 
 
-def start_yellow_box_alerts():
-    """Запускает очередь Telegram и фоновую yellow-box детекцию, если они включены."""
-    if not YELLOW_BOX_ALERT_ENABLED:
+def parse_class_thresholds(value: str) -> dict[str, float]:
+    """Разбирает пороги по классам из строки вида "bird:0.35,dog:0.6"."""
+    result: dict[str, float] = {}
+    for item in value.split(","):
+        if ":" not in item:
+            continue
+        name, threshold = item.split(":", 1)
+        try:
+            result[name.strip().lower()] = float(threshold)
+        except ValueError:
+            log.warning(f"ANIMAL_CLASS_MIN_CONFIDENCE: пропущено некорректное значение {item!r}")
+    return result
+
+
+def start_alerts():
+    """
+    Запускает общую Telegram-очередь и включённые мониторы тревог.
+
+    Жёлтая рамка камеры и YOLO-детекция животных шлют фото в одну очередь
+    с общим rate-limit, чтобы вместе не превысить лимиты Telegram.
+    """
+    if not (YELLOW_BOX_ALERT_ENABLED or ANIMAL_ALERT_ENABLED):
         return None
 
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log.warning(
-            "Yellow box alerts enabled, but TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID are empty"
+            "Telegram alerts enabled, but TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID are empty"
         )
         return None
 
@@ -1061,6 +1115,65 @@ def start_yellow_box_alerts():
     )
     telegram_queue.start()
 
+    workers = [telegram_queue]
+    if YELLOW_BOX_ALERT_ENABLED:
+        workers.append(start_yellow_box_alerts(telegram_queue))
+    if ANIMAL_ALERT_ENABLED:
+        animal_monitor = start_animal_alerts(telegram_queue)
+        if animal_monitor is not None:
+            workers.append(animal_monitor)
+    return workers
+
+
+def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
+    """Загружает ONNX-модель и запускает фоновую детекцию животных; None, если модель недоступна."""
+    global _animal_monitor
+
+    try:
+        classes = parse_classes(ANIMAL_CLASSES)
+    except ValueError as exc:
+        log.warning(f"Детекция животных выключена: {exc}")
+        return None
+
+    detector = load_detector_safely(
+        logger=log,
+        model_path=ANIMAL_MODEL_PATH,
+        classes=classes,
+        min_confidence=ANIMAL_MIN_CONFIDENCE,
+        class_min_confidence=parse_class_thresholds(ANIMAL_CLASS_MIN_CONFIDENCE),
+        regions=ANIMAL_REGIONS,
+        num_threads=ANIMAL_THREADS,
+    )
+    if detector is None:
+        return None
+
+    motion_gate = MotionGate(ANIMAL_MOTION_MIN_CHANGED, regions=ANIMAL_REGIONS) if ANIMAL_MOTION_GATE else None
+    monitor = AnimalFrameMonitor(
+        frame_provider=get_latest_frame_snapshot,
+        alert_queue=telegram_queue.enqueue_alert,
+        detector=detector.detect,
+        check_interval_sec=ANIMAL_CHECK_INTERVAL_SEC,
+        confirm_hits=ANIMAL_CONFIRM_HITS,
+        confirm_window=ANIMAL_CONFIRM_WINDOW,
+        alert_min_interval_sec=ANIMAL_ALERT_MIN_INTERVAL_SEC,
+        motion_gate=motion_gate,
+        max_idle_sec=ANIMAL_MAX_IDLE_SEC,
+        logger=log,
+    )
+    monitor.start()
+    _animal_monitor = monitor
+
+    log.info(
+        "Animal alerts enabled "
+        f"(model={ANIMAL_MODEL_PATH}, input={detector.input_hw}, classes={','.join(classes)}, "
+        f"min_conf={ANIMAL_MIN_CONFIDENCE}, regions={ANIMAL_REGIONS}, check={ANIMAL_CHECK_INTERVAL_SEC}s, "
+        f"confirm={ANIMAL_CONFIRM_HITS}/{ANIMAL_CONFIRM_WINDOW}, motion_gate={ANIMAL_MOTION_GATE})"
+    )
+    return monitor
+
+
+def start_yellow_box_alerts(telegram_queue: RateLimitedTelegramQueue):
+    """Запускает фоновую yellow-box детекцию с отправкой в общую Telegram-очередь."""
     monitor = YellowBoxFrameMonitor(
         frame_provider=get_latest_frame_snapshot,
         alert_queue=telegram_queue.enqueue_alert,
@@ -1078,7 +1191,7 @@ def start_yellow_box_alerts():
         f"rate={YELLOW_BOX_TELEGRAM_RATE_PER_MINUTE}/min, "
         f"queue={YELLOW_BOX_TELEGRAM_QUEUE_SIZE})"
     )
-    return telegram_queue, monitor
+    return monitor
 
 
 # ─── HTTP маршруты ─────────────────────────────────────────────────────────────
@@ -1199,7 +1312,7 @@ def main():
     log.info("  Stream Viewer — запуск")
     log.info("=" * 50)
 
-    _yellow_box_alert_workers = start_yellow_box_alerts()
+    _alert_workers = start_alerts()
 
     capture_thread = threading.Thread(target=capture_loop, daemon=True, name="capture")
     capture_thread.start()

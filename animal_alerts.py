@@ -1,0 +1,195 @@
+"""
+Фоновый монитор животных: берёт последний кадр камеры, ищет животных
+YOLO-детектором и ставит тревогу (фото с рамками) в общую Telegram-очередь.
+
+Ложные срабатывания гасятся тремя механизмами:
+  1. подтверждение — класс должен найтись в confirm_hits из последних
+     confirm_window проверок (один случайный кадр тревогу не вызывает);
+  2. пауза между тревогами по каждому классу отдельно;
+  3. опциональный детектор движения — сеть не запускается на статичной сцене,
+     что экономит CPU (раз в max_idle_sec проверка выполняется всё равно).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from typing import Callable, Sequence
+
+import cv2
+import numpy as np
+
+try:
+    from animal_detector import Detection, draw_detections, split_regions
+    from yellow_box_alerts import FrameSnapshot, TelegramAlert, decode_jpeg
+except ModuleNotFoundError:
+    from stream_viewer.animal_detector import Detection, draw_detections, split_regions  # type: ignore
+    from stream_viewer.yellow_box_alerts import FrameSnapshot, TelegramAlert, decode_jpeg  # type: ignore
+
+REGION_RU = {"top": "верхняя камера", "bottom": "нижняя камера", "full": "кадр"}
+
+
+class MotionGate:
+    """Дешёвый детектор движения по уменьшенным серым кадрам каждой области."""
+
+    def __init__(self, min_changed_fraction: float = 0.002, pixel_threshold: int = 25, regions: str = "halves"):
+        """min_changed_fraction — доля пикселей, изменившихся сильнее pixel_threshold."""
+        self.min_changed_fraction = float(min_changed_fraction)
+        self.pixel_threshold = int(pixel_threshold)
+        self.regions = regions
+        self._prev: dict[str, np.ndarray] = {}
+
+    def has_motion(self, bgr: np.ndarray) -> bool:
+        """Сравнивает кадр с предыдущим; True, если хоть в одной области есть движение."""
+        moved = False
+        for name, y0, y1 in split_regions(bgr.shape[0], self.regions):
+            small = cv2.resize(bgr[y0:y1], (288, 162), interpolation=cv2.INTER_AREA)
+            gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+            prev = self._prev.get(name)
+            self._prev[name] = gray
+            if prev is None:
+                moved = True
+                continue
+            changed = (cv2.absdiff(prev, gray) > self.pixel_threshold).mean()
+            if changed >= self.min_changed_fraction:
+                moved = True
+        return moved
+
+
+def format_animal_alert_text(new_classes: Sequence[str], detections: Sequence[Detection]) -> str:
+    """Формирует подпись Telegram: кто найден, с какой уверенностью и на какой камере."""
+    lines = []
+    for det in detections:
+        lines.append(f"• {det.ru_name} {det.confidence:.2f} ({REGION_RU.get(det.region, det.region)})")
+    ru_new = ", ".join(dict.fromkeys(d.ru_name for d in detections if d.class_name in new_classes))
+    return f"🐾 Обнаружено: {ru_new}\n" + "\n".join(lines)
+
+
+class AnimalFrameMonitor:
+    """Фоновый поток: последний кадр → YOLO → подтверждение → Telegram-тревога."""
+
+    def __init__(
+        self,
+        frame_provider: Callable[[], FrameSnapshot | None],
+        alert_queue: Callable[[TelegramAlert], object],
+        detector: Callable[[np.ndarray], list[Detection]],
+        check_interval_sec: float = 1.0,
+        confirm_hits: int = 2,
+        confirm_window: int = 3,
+        alert_min_interval_sec: float = 120.0,
+        motion_gate: MotionGate | None = None,
+        max_idle_sec: float = 15.0,
+        photo_quality: int = 85,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+        logger: logging.Logger | None = None,
+    ):
+        """Создаёт монитор; detector — функция кадр → список Detection (уже отфильтрованных)."""
+        self._frame_provider = frame_provider
+        self._alert_queue = alert_queue
+        self._detector = detector
+        self._check_interval_sec = max(0.1, float(check_interval_sec))
+        self._confirm_hits = max(1, int(confirm_hits))
+        self._confirm_window = max(self._confirm_hits, int(confirm_window))
+        self._alert_min_interval_sec = max(0.0, float(alert_min_interval_sec))
+        self._motion_gate = motion_gate
+        self._max_idle_sec = float(max_idle_sec)
+        self._photo_quality = int(photo_quality)
+        self._clock = clock
+        self._sleeper = sleeper
+        self._logger = logger or logging.getLogger(__name__)
+        # История последних проверок: множества найденных классов
+        self._history: deque[frozenset[str]] = deque(maxlen=self._confirm_window)
+        self._last_alert_at: dict[str, float] = {}
+        self._last_frame_count: int | None = None
+        self._last_detect_at: float | None = None
+        self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "alerts": 0}
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self, name: str = "animal_monitor") -> None:
+        """Запускает фоновый поток мониторинга."""
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self.run_forever, daemon=True, name=name)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Останавливает фоновый поток мониторинга."""
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=timeout)
+
+    def run_forever(self) -> None:
+        """Проверяет кадры до остановки, выдерживая интервал от старта проверки."""
+        while not self._stop_event.is_set():
+            started_at = self._clock()
+            try:
+                self.run_once()
+            except Exception as exc:
+                self._logger.warning(f"Animal monitor error: {exc}")
+            elapsed = self._clock() - started_at
+            self._sleeper(max(0.0, self._check_interval_sec - elapsed))
+
+    def _need_inference(self, image: np.ndarray, now: float) -> bool:
+        """Решает, запускать ли сеть: есть движение, недавно были животные или давно не проверяли."""
+        if self._motion_gate is None:
+            return True
+        moved = self._motion_gate.has_motion(image)
+        if moved:
+            return True
+        # Пока объект в кадре (недавние находки), проверяем без оглядки на движение
+        if any(self._history):
+            return True
+        return self._last_detect_at is None or now - self._last_detect_at >= self._max_idle_sec
+
+    def run_once(self) -> bool:
+        """Проверяет один новый кадр; True, если тревога поставлена в очередь."""
+        snapshot = self._frame_provider()
+        if snapshot is None or snapshot.frame_count == self._last_frame_count:
+            return False
+        self._last_frame_count = snapshot.frame_count
+
+        image = snapshot.bgr_frame if snapshot.bgr_frame is not None else decode_jpeg(snapshot.jpeg_bytes)
+        if image is None:
+            return False
+        self.stats["checks"] += 1
+
+        now = self._clock()
+        if not self._need_inference(image, now):
+            self.stats["skipped_static"] += 1
+            self._history.append(frozenset())
+            return False
+
+        self._last_detect_at = now
+        self.stats["inferences"] += 1
+        detections = self._detector(image)
+        present = frozenset(d.class_name for d in detections)
+        self._history.append(present)
+        if not present:
+            return False
+
+        # Подтверждение: класс встречается в confirm_hits из последних confirm_window проверок
+        confirmed = [c for c in present if sum(c in h for h in self._history) >= self._confirm_hits]
+        ready = [
+            c for c in confirmed
+            if c not in self._last_alert_at or now - self._last_alert_at[c] >= self._alert_min_interval_sec
+        ]
+        if not ready:
+            return False
+
+        photo = draw_detections(image, detections)
+        ok, encoded = cv2.imencode(".jpg", photo, [cv2.IMWRITE_JPEG_QUALITY, self._photo_quality])
+        if not ok:
+            return False
+        alert = TelegramAlert(text=format_animal_alert_text(ready, detections), photo_bytes=encoded.tobytes())
+        if self._alert_queue(alert) is False:
+            return False
+        for c in ready:
+            self._last_alert_at[c] = now
+        self.stats["alerts"] += 1
+        self._logger.info(f"Animal alert: {', '.join(sorted(ready))}")
+        return True
