@@ -184,7 +184,7 @@ ANIMAL_MODEL_PATH = os.getenv("ANIMAL_MODEL_PATH", "models/animals.onnx").strip(
 # http://host.docker.internal:5051/detect. Пусто — локальная ONNX-модель на CPU.
 ANIMAL_DETECTOR_URL = os.getenv("ANIMAL_DETECTOR_URL", "").strip()
 ANIMAL_CLASSES = os.getenv("ANIMAL_CLASSES", "").strip() or None
-ANIMAL_MIN_CONFIDENCE = _env_float("ANIMAL_MIN_CONFIDENCE", 0.5)
+ANIMAL_MIN_CONFIDENCE = _env_float("ANIMAL_MIN_CONFIDENCE", 0.25)
 # Свои пороги для классов: "bird:0.35,dog:0.6"
 ANIMAL_CLASS_MIN_CONFIDENCE = os.getenv("ANIMAL_CLASS_MIN_CONFIDENCE", "").strip()
 # halves — детектировать верхнюю и нижнюю камеры отдельно (точнее), full — кадр целиком
@@ -196,7 +196,7 @@ ANIMAL_ALERT_MIN_INTERVAL_SEC = _env_float("ANIMAL_ALERT_MIN_INTERVAL_SEC", 120.
 ANIMAL_THREADS = _env_int("ANIMAL_THREADS", 1)
 # Детектор движения: без движения сеть не запускается (экономия CPU)
 ANIMAL_MOTION_GATE = _env_bool("ANIMAL_MOTION_GATE", default=True)
-ANIMAL_MOTION_MIN_CHANGED = _env_float("ANIMAL_MOTION_MIN_CHANGED", 0.002)
+ANIMAL_MOTION_MIN_CHANGED = _env_float("ANIMAL_MOTION_MIN_CHANGED", 0.001)
 ANIMAL_MAX_IDLE_SEC = _env_float("ANIMAL_MAX_IDLE_SEC", 15.0)
 # Детекция, не сдвигавшаяся дольше стольких секунд, — предмет сцены; 0 — фильтр выключен
 ANIMAL_STATIC_AFTER_SEC = _env_float("ANIMAL_STATIC_AFTER_SEC", 300.0)

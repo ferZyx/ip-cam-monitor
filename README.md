@@ -132,15 +132,17 @@ Yellow-box Telegram alerts (опционально):
 
 - `ANIMAL_ALERT_ENABLED` (`0` по умолчанию) — включить детекцию.
 - `ANIMAL_MODEL_PATH` (`models/animals.onnx`) — ONNX-модель YOLO, экспорт см. `models/README.md`.
+- `ANIMAL_DETECTOR_URL` (пусто) — адрес нативного сервиса детекции, например `http://host.docker.internal:5051/detect`;
+  пусто — лёгкая ONNX-модель на CPU в контейнере (заметно хуже ночью, см. ниже).
 - `ANIMAL_CLASSES` (пусто = `bird,cat,dog,horse,sheep,cow,bear`) — классы COCO через запятую; `person` тоже можно.
-- `ANIMAL_MIN_CONFIDENCE` (`0.5`) — порог уверенности; `ANIMAL_CLASS_MIN_CONFIDENCE` — свои пороги, например `bird:0.35`.
+- `ANIMAL_MIN_CONFIDENCE` (`0.25`) — порог уверенности (подобран по суточной записи вместе с подтверждением 2 из 3); `ANIMAL_CLASS_MIN_CONFIDENCE` — свои пороги, например `bird:0.35`.
 - `ANIMAL_REGIONS` (`halves`) — детектировать верхнюю и нижнюю камеры отдельно (`full` — кадр целиком, дешевле, но мелкие объекты хуже).
 - `ANIMAL_CHECK_INTERVAL_SEC` (`1`) — как часто проверять последний кадр.
 - `ANIMAL_CONFIRM_HITS` / `ANIMAL_CONFIRM_WINDOW` (`2` / `3`) — животное должно найтись в 2 из 3 последних проверок в том же месте
   (снежинки в ИК-подсветке каждый раз в новом месте и не подтверждаются; кошку/собаку модель путает, подпись выбирается голосованием).
 - `ANIMAL_ALERT_MIN_INTERVAL_SEC` (`120`) — общая пауза между тревогами о животных.
 - `ANIMAL_STATIC_AFTER_SEC` (`300`) — «животное», не сдвинувшееся столько секунд, считается предметом сцены и тревог не даёт; `0` — выключить.
-- `ANIMAL_MOTION_GATE` (`1`), `ANIMAL_MOTION_MIN_CHANGED` (`0.002`), `ANIMAL_MAX_IDLE_SEC` (`15`) — без движения в кадре сеть
+- `ANIMAL_MOTION_GATE` (`1`), `ANIMAL_MOTION_MIN_CHANGED` (`0.001`), `ANIMAL_MAX_IDLE_SEC` (`15`) — без движения в кадре сеть
   не запускается (контрольная проверка раз в `ANIMAL_MAX_IDLE_SEC`).
 - `ANIMAL_THREADS` (`1`) — потоков onnxruntime; один поток не отнимает ядра у захвата видео.
 
@@ -148,6 +150,30 @@ Yellow-box Telegram alerts (опционально):
 половину через YOLO (onnxruntime на CPU, без PyTorch, ~15–20 мс на половину для nano-модели). Подтверждённая
 находка уходит в Telegram фото с рамками и подписью вида «🐾 Обнаружено: кошка». Счётчики работы — в `/status`
 (`animal_detection`). Подбор модели и порогов по суточной записи камеры — скрипты `experiments/yolo_day_*.py`.
+
+### Точная детекция на Neural Engine (рекомендуется на Mac mini)
+
+Docker на macOS не видит GPU и Neural Engine, поэтому точная модель (yolo26x, вход 1280) работает в отдельном
+нативном процессе `detector_service.py`, а контейнер отправляет ему уменьшенный до 1280 px кадр.
+Цена: ~65 мс Neural Engine на половину кадра и ~7 мс CPU; с детектором движения сеть запускается примерно
+в 20% проверок.
+
+Почему не лёгкая модель: на суточной записи камеры (снег, ночь, ИК-подсветка) nano/small-модели не увидели
+кошку ночью (~40x55 px) и путали снежинки с птицами. Точная модель с порогом 0.25 и подтверждением 2 из 3
+нашла все 7 появлений животных за 14.6 часа (кошки днём и ночью, собака) без единой ложной тревоги.
+
+Установка на Mac mini:
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements-detector.txt
+# модель models/animals_hq.mlpackage — см. models/README.md
+deploy/macos/install_detector_service.sh
+curl http://127.0.0.1:5051/health
+```
+
+Затем в `.env`: `ANIMAL_ALERT_ENABLED=1`, `ANIMAL_DETECTOR_URL=http://host.docker.internal:5051/detect`,
+и `docker compose up -d --build`. Лог сервиса: `~/Library/Logs/ip-cam-detector.log`.
 
 Remote push (опционально, для просмотра вне дома):
 

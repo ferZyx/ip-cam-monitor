@@ -206,7 +206,8 @@ def cmd_static(run: str) -> None:
         print(f"  {key}: {n} кадров ({share:.1%})")
 
 
-def simulate(rows, model, thresholds, confirm_hits, confirm_window, cooldown_sec, motion_min=None, static_after=300.0):
+def simulate(rows, model, thresholds, confirm_hits, confirm_window, cooldown_sec, motion_min=None, static_after=300.0,
+             max_idle_sec=15.0):
     """
     Моделирует серверный AnimalFrameMonitor на последовательности кадров каждой половины.
 
@@ -225,11 +226,16 @@ def simulate(rows, model, thresholds, confirm_hits, confirm_window, cooldown_sec
         history = []
         last_alert = {}
         static = StaticObjectFilter(static_after) if static_after else None
+        last_inference = None
         for r in (x for x in rows if x["half"] == half):
             recent = history[-confirm_window:]
-            if motion_min is not None and r.get("changed") is not None and r["changed"] < motion_min and not any(recent):
+            # Как MotionGate + max_idle_sec: без движения сеть не запускается, кроме контрольной проверки
+            idle_due = last_inference is None or r["t"] - last_inference >= max_idle_sec
+            if (motion_min is not None and r.get("changed") is not None and r["changed"] < motion_min
+                    and not any(recent) and not idle_due):
                 history.append(())
                 continue
+            last_inference = r["t"]
             inferences += 1
             dets = [
                 Detection(ANIMALS[d[0]], d[1], tuple(d[2:6]), str(half))

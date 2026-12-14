@@ -39,7 +39,7 @@ REGION_RU = {"top": "верхняя камера", "bottom": "нижняя ка�
 class MotionGate:
     """Дешёвый детектор движения по уменьшенным серым кадрам каждой области."""
 
-    def __init__(self, min_changed_fraction: float = 0.002, pixel_threshold: int = 25, regions: str = "halves"):
+    def __init__(self, min_changed_fraction: float = 0.001, pixel_threshold: int = 25, regions: str = "halves"):
         """min_changed_fraction — доля пикселей, изменившихся сильнее pixel_threshold."""
         self.min_changed_fraction = float(min_changed_fraction)
         self.pixel_threshold = int(pixel_threshold)
