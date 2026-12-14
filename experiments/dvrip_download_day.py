@@ -149,7 +149,8 @@ def main() -> None:
                 try:
                     size = download_record(cam, rec, target)
                     break
-                except (OSError, ConnectionError, struct.error) as exc:
+                except (OSError, ConnectionError, struct.error, AttributeError) as exc:
+                    # AttributeError — сокет None после неудачного повторного логина
                     # Обрыв Wi-Fi камеры: выкидываем недокачанный файл, ждём и логинимся заново
                     target.with_suffix(target.suffix + ".part").unlink(missing_ok=True)
                     print(f"  {target.name}: сбой ({exc!r}), попытка {attempt}/{args.retries}", flush=True)
