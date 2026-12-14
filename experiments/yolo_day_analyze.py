@@ -198,28 +198,45 @@ def cmd_static(run: str) -> None:
         print(f"  {key}: {n} кадров ({share:.1%})")
 
 
-def simulate(rows, model, thresholds, confirm_hits, confirm_window, cooldown_sec, motion_min=None):
+def simulate(rows, model, thresholds, confirm_hits, confirm_window, cooldown_sec, motion_min=None, static_after=300.0):
     """
-    Моделирует серверный монитор на последовательности опорных кадров одной половины.
+    Моделирует серверный AnimalFrameMonitor на последовательности кадров каждой половины.
 
+    Та же логика, что в animal_alerts.py: пропуск сети без движения, фильтр статичных
+    объектов, подтверждение по месту (boxes_near) и пауза по классу.
     Возвращает список тревог (время, половина, классы) и число запусков сети.
     """
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from animal_alerts import StaticObjectFilter, boxes_near
+    from animal_detector import Detection
+
     alerts = []
     inferences = 0
     for half in (0, 1):
         history = []
         last_alert = {}
+        static = StaticObjectFilter(static_after) if static_after else None
         for r in (x for x in rows if x["half"] == half):
-            if motion_min is not None and r["changed"] is not None and r["changed"] < motion_min and not any(history[-confirm_window:]):
-                history.append(set())
+            recent = history[-confirm_window:]
+            if motion_min is not None and r.get("changed") is not None and r["changed"] < motion_min and not any(recent):
+                history.append(())
                 continue
             inferences += 1
-            present = {ANIMALS[d[0]] for d in r["dets"].get(model, [])
-                       if d[0] in ANIMALS and d[1] >= thresholds.get(ANIMALS[d[0]], thresholds["default"])}
-            history.append(present)
+            dets = [
+                Detection(ANIMALS[d[0]], d[1], tuple(d[2:6]), str(half))
+                for d in r["dets"].get(model, [])
+                if d[0] in ANIMALS and d[1] >= thresholds.get(ANIMALS[d[0]], thresholds["default"])
+            ]
+            if static is not None and dets:
+                dets = static.update(dets, r["t"])
+            history.append(tuple(dets))
             window = history[-confirm_window:]
-            ready = [c for c in present if sum(c in h for h in window) >= confirm_hits
-                     and (c not in last_alert or r["t"] - last_alert[c] >= cooldown_sec)]
+            confirmed = {
+                d.class_name for d in dets
+                if sum(any(p.class_name == d.class_name and boxes_near(p.box, d.box) for p in past) for past in window) >= confirm_hits
+            }
+            ready = [c for c in confirmed if c not in last_alert or r["t"] - last_alert[c] >= cooldown_sec]
             if ready:
                 for c in ready:
                     last_alert[c] = r["t"]
