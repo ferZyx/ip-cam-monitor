@@ -19,10 +19,15 @@ except ModuleNotFoundError:
 
 @dataclass(frozen=True)
 class FrameSnapshot:
-    """Снимок последнего кадра камеры для фоновой детекции."""
+    """
+    Снимок последнего кадра камеры для фоновой детекции.
+
+    jpeg_bytes=None — кадр есть только в BGR (RTSP): JPEG для Telegram
+    кодируется лишь при тревоге, см. snapshot_to_jpeg().
+    """
 
     frame_count: int
-    jpeg_bytes: bytes
+    jpeg_bytes: bytes | None
     bgr_frame: object | None = None
 
 
@@ -173,6 +178,18 @@ def snapshot_to_detection_image(snapshot: FrameSnapshot, max_width: int):
     return resize_for_detection(image, max_width=max_width)
 
 
+def snapshot_to_jpeg(snapshot: FrameSnapshot, quality: int = 90) -> bytes | None:
+    """Возвращает JPEG снимка: готовый из камеры или закодированный из BGR."""
+    if snapshot.jpeg_bytes:
+        return snapshot.jpeg_bytes
+    if snapshot.bgr_frame is None:
+        return None
+    ok, encoded = cv2.imencode(
+        ".jpg", snapshot.bgr_frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)]
+    )
+    return encoded.tobytes() if ok else None
+
+
 def format_alert_text(result: dict) -> str:
     """Формирует короткую подпись Telegram для найденной жёлтой рамки."""
     confidence = float(result.get("confidence", 0.0))
@@ -269,9 +286,14 @@ class YellowBoxFrameMonitor:
         ):
             return False
 
+        # JPEG кодируется только здесь, при реальной тревоге
+        photo_bytes = snapshot_to_jpeg(snapshot)
+        if photo_bytes is None:
+            return False
+
         alert = TelegramAlert(
             text=format_alert_text(result),
-            photo_bytes=snapshot.jpeg_bytes,
+            photo_bytes=photo_bytes,
         )
         queued = self._alert_queue(alert)
         if queued is not False:

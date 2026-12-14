@@ -221,7 +221,9 @@ class CameraState:
     def __init__(self):
         """Создаёт пустое состояние камеры и счётчики потока."""
         self.lock = threading.Lock()
-        self.frame: bytes | None = None  # JPEG bytes
+        # JPEG последнего кадра. В RTSP-режиме None: кадр хранится только как BGR,
+        # а JPEG кодируется лениво в get_frame() (snapshot, Telegram).
+        self.frame: bytes | None = None
         self.frame_bgr = None  # last BGR frame (optional)
         self.frame_event = threading.Event()
         self.camera_ip: str | None = None
@@ -237,9 +239,17 @@ class CameraState:
         # Каждый кадр кодируется один раз на режим, сколько бы клиентов ни смотрело.
         self.stream_cache: dict[str, tuple[int, bytes]] = {}
         self.stream_cache_lock = threading.Lock()
+        # Кэш лениво закодированного полноразмерного JPEG: (frame_count, jpeg)
+        self.full_jpeg_cache: tuple[int, bytes] | None = None
+        self.full_jpeg_lock = threading.Lock()
 
-    def set_frame(self, jpeg_bytes: bytes, bgr_frame=None):
-        """Сохраняет последний кадр и будит клиентов MJPEG-потока."""
+    def set_frame(self, jpeg_bytes: bytes | None, bgr_frame=None):
+        """
+        Сохраняет последний кадр и будит клиентов MJPEG-потока.
+
+        jpeg_bytes=None — кадр есть только в BGR (RTSP): JPEG будет закодирован
+        по запросу, а не на каждый кадр камеры.
+        """
         with self.lock:
             self.frame = jpeg_bytes
             self.frame_bgr = bgr_frame
@@ -247,10 +257,34 @@ class CameraState:
         self.frame_event.set()
         self.frame_event.clear()
 
-    def get_frame(self) -> bytes | None:
-        """Возвращает последний JPEG-кадр."""
+    def has_frame(self) -> bool:
+        """Проверяет, получен ли от камеры хотя бы один кадр."""
         with self.lock:
-            return self.frame
+            return self.frame is not None or self.frame_bgr is not None
+
+    def get_frame(self) -> bytes | None:
+        """
+        Возвращает полноразмерный JPEG последнего кадра.
+
+        Для RTSP-кадров JPEG кодируется лениво и кэшируется по номеру кадра:
+        пока никто не просит snapshot или фото тревоги, CPU на это не тратится.
+        """
+        with self.lock:
+            count, jpeg, bgr = self.frame_count, self.frame, self.frame_bgr
+        if jpeg is not None:
+            return jpeg
+        if bgr is None:
+            return None
+
+        # Кодирование вне основного lock: захват кадров не ждёт JPEG
+        with self.full_jpeg_lock:
+            cached = self.full_jpeg_cache
+            if cached is not None and cached[0] == count:
+                return cached[1]
+            encoded = encode_jpeg(bgr, JPEG_QUALITY)
+            if encoded is not None:
+                self.full_jpeg_cache = (count, encoded)
+            return encoded
 
     def get_frame_bgr(self):
         """Возвращает последний BGR-кадр, если он доступен."""
@@ -270,7 +304,7 @@ class CameraState:
         """
         with self.lock:
             count, jpeg, bgr = self.frame_count, self.frame, self.frame_bgr
-        if jpeg is None:
+        if jpeg is None and bgr is None:
             return None
 
         # Кодирование под отдельным lock: захват кадров не ждёт, а параллельные
@@ -323,6 +357,14 @@ class CameraState:
         }
 
 
+def encode_jpeg(bgr, quality: int) -> bytes | None:
+    """Кодирует BGR-кадр в JPEG; возвращает None при ошибке кодирования."""
+    if bgr is None:
+        return None
+    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    return encoded.tobytes() if ok else None
+
+
 def crop_frame(bgr, cam_mode: str):
     """Обрезает BGR-кадр под режим просмотра: full — целиком, top/bottom — половина."""
     if cam_mode == "full" or bgr is None:
@@ -357,7 +399,7 @@ def parse_stream_size(value: str | None) -> tuple[int, int] | None:
 
 
 def build_stream_jpeg(
-    jpeg_bytes: bytes,
+    jpeg_bytes: bytes | None,
     bgr,
     cam_mode: str,
     max_width: int,
@@ -370,13 +412,21 @@ def build_stream_jpeg(
     max_width x max_height (без увеличения, с сохранением пропорций) и
     перекодирование с quality. Если задан exact_size=(w, h), кадр растягивается
     ровно до этого размера без сохранения пропорций — клиенту не нужно ничего
-    масштабировать. При любой ошибке возвращает исходный JPEG.
+    масштабировать. При любой ошибке возвращает исходный JPEG (или None, если
+    кадр пришёл только в BGR).
     """
-    # Полный кадр без ограничений по размеру — отдаём исходник без перекодирования
-    if cam_mode == "full" and max_width <= 0 and max_height <= 0 and not exact_size:
+    # Полный кадр без ограничений по размеру — отдаём исходник без перекодирования.
+    # RTSP-кадр хранится только в BGR: тогда ниже он просто кодируется как есть.
+    if (
+        jpeg_bytes is not None
+        and cam_mode == "full"
+        and max_width <= 0
+        and max_height <= 0
+        and not exact_size
+    ):
         return jpeg_bytes
 
-    if bgr is None:
+    if bgr is None and jpeg_bytes is not None:
         try:
             import numpy as np
 
@@ -779,7 +829,6 @@ def rtsp_read_loop(
     Если передан upgrader (захват идёт с sub-потока), возвращает (cap, frame)
     main-потока, как только он снова откроется; иначе None при потере потока.
     """
-    encode_params = [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
     fps_counter = 0
     fps_timer = time.time()
     frame_interval = 1.0 / MAX_FPS if MAX_FPS > 0 else 0
@@ -789,7 +838,7 @@ def rtsp_read_loop(
     last_push_check = 0.0
 
     state.set_status("streaming")
-    log.info(f"RTSP read loop started (max_fps={MAX_FPS}, quality={JPEG_QUALITY})")
+    log.info(f"RTSP read loop started (max_fps={MAX_FPS}, JPEG по запросу)")
 
     try:
         while True:
@@ -833,11 +882,10 @@ def rtsp_read_loop(
                 continue
             last_frame_time = now
 
-            ok, jpeg = cv2.imencode(".jpg", frame, encode_params)
-            if not ok:
-                continue
-
-            state.set_frame(jpeg.tobytes(), bgr_frame=frame)
+            # Полноразмерный JPEG не кодируем: браузеру /stream отдаёт уменьшенный
+            # кадр из BGR, а полный JPEG нужен только для /snapshot и Telegram —
+            # его лениво кодирует state.get_frame(). Это главная экономия CPU.
+            state.set_frame(None, bgr_frame=frame)
 
             if not state.resolution:
                 h, w = frame.shape[:2]
@@ -971,10 +1019,10 @@ def send_telegram(text: str, photo_bytes: bytes | None = None):
 # ─── Yellow-box Telegram alerts ───────────────────────────────────────────────
 
 
-def get_yellow_box_frame_snapshot() -> FrameSnapshot | None:
-    """Возвращает последний кадр камеры для фоновой yellow-box детекции."""
+def get_latest_frame_snapshot() -> FrameSnapshot | None:
+    """Возвращает последний кадр камеры для фоновых детекторов (рамка, животные)."""
     with state.lock:
-        if state.frame is None:
+        if state.frame is None and state.frame_bgr is None:
             return None
 
         # Берём JPEG, BGR и номер кадра под одним lock, чтобы монитор не смешивал кадры.
@@ -1014,7 +1062,7 @@ def start_yellow_box_alerts():
     telegram_queue.start()
 
     monitor = YellowBoxFrameMonitor(
-        frame_provider=get_yellow_box_frame_snapshot,
+        frame_provider=get_latest_frame_snapshot,
         alert_queue=telegram_queue.enqueue_alert,
         check_interval_sec=YELLOW_BOX_CHECK_INTERVAL_SEC,
         alert_min_interval_sec=YELLOW_BOX_ALERT_MIN_INTERVAL_SEC,
@@ -1099,17 +1147,21 @@ def snapshot():
     if cam_mode not in {"full", "top", "bottom"}:
         cam_mode = "full"
 
-    frame_jpeg = state.get_frame()
-    if frame_jpeg is None:
-        return "Нет кадра", 503
-
     if cam_mode == "full":
+        frame_jpeg = state.get_frame()
+        if frame_jpeg is None:
+            return "Нет кадра", 503
         return Response(
             frame_jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-cache"}
         )
 
+    # Для половины кадра берём BGR сразу: полный JPEG здесь не нужен
     bgr = state.get_frame_bgr()
+    frame_jpeg = None
     if bgr is None:
+        frame_jpeg = state.get_frame()
+        if frame_jpeg is None:
+            return "Нет кадра", 503
         try:
             import numpy as np
 
@@ -1124,16 +1176,12 @@ def snapshot():
         )
 
     # /snapshot отдаёт кадр в полном разрешении — для скачивания и разбора деталей
-    bgr = crop_frame(bgr, cam_mode)
-
-    ok, jpeg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-    if not ok:
-        return Response(
-            frame_jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-cache"}
-        )
-    return Response(
-        jpeg.tobytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-cache"}
-    )
+    jpeg = encode_jpeg(crop_frame(bgr, cam_mode), JPEG_QUALITY)
+    if jpeg is None:
+        jpeg = frame_jpeg or state.get_frame()
+        if jpeg is None:
+            return "Нет кадра", 503
+    return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-cache"})
 
 
 @app.route("/status")
