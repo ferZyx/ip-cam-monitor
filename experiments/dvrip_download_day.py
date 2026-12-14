@@ -91,54 +91,83 @@ def download_record(cam: DVRIPCam, rec: dict, target: Path) -> int:
     return total
 
 
+def connect(ip: str) -> DVRIPCam:
+    """Логинится в камеру и готовит сокет к бинарной загрузке."""
+    cam = DVRIPCam(ip, port=server.DVRIP_PORT, user=server.CAMERA_USER, password=server.CAMERA_PASS)
+    if not cam.login():
+        raise ConnectionError("DVRIP логин неуспешен")
+    # Keep-alive таймер шлёт пакеты в тот же сокет и испортил бы бинарный поток
+    if cam.alive:
+        cam.alive.cancel()
+    cam.socket.settimeout(30)
+    return cam
+
+
+def target_for(rec: dict) -> Path:
+    """Путь локального файла для записи с SD-карты."""
+    return OUT_DIR / rec["BeginTime"][:10] / (Path(rec["FileName"]).name.split("[")[0] + ".h265")
+
+
 def main() -> None:
-    """Скачивает записи за последние N часов (или указанное окно) с SD-карты камеры."""
+    """Скачивает записи за окно времени с SD-карты камеры, переподключаясь при сбоях связи."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--hours", type=float, default=24)
+    parser.add_argument("--hours", type=float, default=24, help="Окно от текущего момента назад (если нет --begin)")
+    parser.add_argument("--begin", help="Начало окна 'YYYY-MM-DD HH:MM:SS'")
+    parser.add_argument("--end", help="Конец окна 'YYYY-MM-DD HH:MM:SS'")
     parser.add_argument("--limit", type=int, default=0, help="Скачать не больше N файлов (0 — все)")
     parser.add_argument("--shard", default="0/1", help="k/n — взять каждый n-й файл со сдвигом k (параллельные процессы)")
+    parser.add_argument("--retries", type=int, default=8, help="Попыток на файл при обрывах связи")
     args = parser.parse_args()
 
     ip = server.discover_camera()
     if not ip:
         sys.exit("Камера не найдена")
-    cam = DVRIPCam(ip, port=server.DVRIP_PORT, user=server.CAMERA_USER, password=server.CAMERA_PASS)
-    if not cam.login():
-        sys.exit("DVRIP логин неуспешен")
-    # Keep-alive таймер шлёт пакеты в тот же сокет и испортил бы бинарный поток
-    if cam.alive:
-        cam.alive.cancel()
-    cam.socket.settimeout(30)
+    cam = connect(ip)
 
+    end = datetime.strptime(args.end, DATE_FMT) if args.end else datetime.now()
+    begin = datetime.strptime(args.begin, DATE_FMT) if args.begin else end - timedelta(hours=args.hours)
+    records = query_files(cam, begin, end, "h264")
+    # Последний файл ещё пишется — его не трогаем
+    records = [r for r in records if datetime.strptime(r["EndTime"], DATE_FMT) < datetime.now() - timedelta(minutes=1)]
+    # Шардирование: несколько процессов качают разные файлы по отдельным сессиям
+    shard_k, shard_n = (int(x) for x in args.shard.split("/"))
+    records = [r for r in records[shard_k::shard_n] if not target_for(r).exists()]
+    if args.limit:
+        records = records[: args.limit]
+    print(f"К скачиванию: {len(records)} файлов", flush=True)
+
+    started = time.monotonic()
+    done_bytes = 0
     try:
-        end = datetime.now()
-        begin = end - timedelta(hours=args.hours)
-        records = query_files(cam, begin, end, "h264")
-        # Последний файл ещё пишется — его не трогаем
-        records = [r for r in records if datetime.strptime(r["EndTime"], DATE_FMT) < end - timedelta(minutes=1)]
-        # Шардирование: несколько процессов качают разные файлы по отдельным сессиям
-        shard_k, shard_n = (int(x) for x in args.shard.split("/"))
-        records = [r for r in records[shard_k::shard_n]
-                   if not (OUT_DIR / r["BeginTime"][:10] / (Path(r["FileName"]).name.split("[")[0] + ".h265")).exists()]
-        if args.limit:
-            records = records[: args.limit]
-        print(f"К скачиванию: {len(records)} файлов")
-
-        started = time.monotonic()
-        done_bytes = 0
         for i, rec in enumerate(records, 1):
-            name = Path(rec["FileName"]).name.split("[")[0] + ".h265"
-            target = OUT_DIR / rec["BeginTime"][:10] / name
+            target = target_for(rec)
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
                 continue
-            t0 = time.monotonic()
-            size = download_record(cam, rec, target)
+            for attempt in range(1, args.retries + 1):
+                t0 = time.monotonic()
+                try:
+                    size = download_record(cam, rec, target)
+                    break
+                except (OSError, ConnectionError, struct.error) as exc:
+                    # Обрыв Wi-Fi камеры: выкидываем недокачанный файл, ждём и логинимся заново
+                    target.with_suffix(target.suffix + ".part").unlink(missing_ok=True)
+                    print(f"  {target.name}: сбой ({exc!r}), попытка {attempt}/{args.retries}", flush=True)
+                    cam.close()
+                    time.sleep(min(60, 10 * attempt))
+                    try:
+                        cam = connect(ip)
+                    except Exception as login_exc:
+                        print(f"  переподключение не удалось: {login_exc!r}", flush=True)
+            else:
+                print(f"  {target.name}: пропущен после {args.retries} попыток", flush=True)
+                continue
             dt = time.monotonic() - t0
             done_bytes += size
             speed = size / dt / 1024 / 1024 if dt > 0 else 0
             avg = done_bytes / (time.monotonic() - started) / 1024 / 1024
-            print(f"[{i}/{len(records)}] {target.name}: {size / 1024 / 1024:.1f} МБ за {dt:.1f} с ({speed:.2f} МБ/с, среднее {avg:.2f} МБ/с)", flush=True)
+            print(f"[{i}/{len(records)}] {target.name}: {size / 1024 / 1024:.1f} МБ за {dt:.1f} с "
+                  f"({speed:.2f} МБ/с, среднее {avg:.2f} МБ/с)", flush=True)
     finally:
         cam.close()
 
