@@ -3,8 +3,9 @@
 YOLO-детектором и ставит тревогу (фото с рамками) в общую Telegram-очередь.
 
 Ложные срабатывания гасятся тремя механизмами:
-  1. подтверждение — класс должен найтись в confirm_hits из последних
-     confirm_window проверок (один случайный кадр тревогу не вызывает);
+  1. подтверждение — объект класса должен найтись в confirm_hits из последних
+     confirm_window проверок рядом с тем же местом (один случайный кадр и
+     снежинки в ИК-подсветке, каждый раз в новом месте, тревогу не вызывают);
   2. пауза между тревогами по каждому классу отдельно;
   3. фильтр статичных объектов — то, что «животное» стоит на одном месте дольше
      static_after_sec (пень, шина, камень), больше тревог не вызывает;
@@ -112,6 +113,21 @@ class StaticObjectFilter:
         return moving
 
 
+def boxes_near(a: Sequence[float], b: Sequence[float], factor: float = 1.5) -> bool:
+    """
+    Проверяет, что два бокса — вероятно, один и тот же объект в соседних проверках.
+
+    Центры должны отстоять не дальше factor × наибольшей стороны боксов: животное за
+    секунду смещается на порядок своего размера, а снежинки вспыхивают где попало.
+    """
+    if box_iou(a, b) > 0:
+        return True
+    acx, acy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
+    bcx, bcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    size = max(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1])
+    return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5 <= factor * size
+
+
 def format_animal_alert_text(new_classes: Sequence[str], detections: Sequence[Detection]) -> str:
     """Формирует подпись Telegram: кто найден, с какой уверенностью и на какой камере."""
     lines = []
@@ -156,8 +172,8 @@ class AnimalFrameMonitor:
         self._clock = clock
         self._sleeper = sleeper
         self._logger = logger or logging.getLogger(__name__)
-        # История последних проверок: множества найденных классов
-        self._history: deque[frozenset[str]] = deque(maxlen=self._confirm_window)
+        # История последних проверок: детекции каждой проверки (пусто — ничего или пропуск)
+        self._history: deque[tuple[Detection, ...]] = deque(maxlen=self._confirm_window)
         self._last_alert_at: dict[str, float] = {}
         self._last_frame_count: int | None = None
         self._last_detect_at: float | None = None
@@ -202,6 +218,14 @@ class AnimalFrameMonitor:
             return True
         return self._last_detect_at is None or now - self._last_detect_at >= self._max_idle_sec
 
+    def _is_confirmed(self, det: Detection) -> bool:
+        """Считает проверки из окна, где рядом с det был объект того же класса."""
+        hits = sum(
+            any(p.class_name == det.class_name and boxes_near(p.box, det.box) for p in past)
+            for past in self._history
+        )
+        return hits >= self._confirm_hits
+
     def run_once(self) -> bool:
         """Проверяет один новый кадр; True, если тревога поставлена в очередь."""
         snapshot = self._frame_provider()
@@ -217,7 +241,7 @@ class AnimalFrameMonitor:
         now = self._clock()
         if not self._need_inference(image, now):
             self.stats["skipped_static"] += 1
-            self._history.append(frozenset())
+            self._history.append(())
             return False
 
         self._last_detect_at = now
@@ -227,13 +251,13 @@ class AnimalFrameMonitor:
             moving = self._static_filter.update(detections, now)
             self.stats["static_objects"] += len(detections) - len(moving)
             detections = moving
-        present = frozenset(d.class_name for d in detections)
-        self._history.append(present)
-        if not present:
+        self._history.append(tuple(detections))
+        if not detections:
             return False
 
-        # Подтверждение: класс встречается в confirm_hits из последних confirm_window проверок
-        confirmed = [c for c in present if sum(c in h for h in self._history) >= self._confirm_hits]
+        # Подтверждение: объект того же класса рядом с тем же местом в confirm_hits
+        # из последних confirm_window проверок (текущая проверка тоже считается)
+        confirmed = sorted({d.class_name for d in detections if self._is_confirmed(d)})
         ready = [
             c for c in confirmed
             if c not in self._last_alert_at or now - self._last_alert_at[c] >= self._alert_min_interval_sec

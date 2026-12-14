@@ -61,6 +61,23 @@ class AnimalFrameMonitorTests(unittest.TestCase):
         photo = cv2.imdecode(np.frombuffer(enqueued[0].photo_bytes, np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(photo.shape, (240, 320, 3))
 
+    def test_scattered_detections_do_not_confirm(self):
+        """«Птицы» в разных концах кадра (снежинки в ИК) не подтверждают друг друга."""
+        enqueued, clock = [], [100.0]
+        flakes = [[Detection("bird", 0.6, (x, 50, x + 30, 80), "top")] for x in (10, 400, 900, 1500, 2000)]
+        monitor = make_monitor(flakes, clock, enqueued)
+        for _ in range(5):
+            self.assertFalse(monitor.run_once())
+        self.assertEqual(enqueued, [])
+
+    def test_moving_animal_confirms(self):
+        """Кот, сместившийся на полкорпуса, подтверждается."""
+        enqueued, clock = [], [100.0]
+        steps = [[Detection("cat", 0.7, (100 + i * 30, 100, 160 + i * 30, 160), "top")] for i in range(2)]
+        monitor = make_monitor(steps, clock, enqueued)
+        self.assertFalse(monitor.run_once())
+        self.assertTrue(monitor.run_once())
+
     def test_cooldown_is_per_class(self):
         """Кот после тревоги молчит паузу, но новая птица сообщается сразу."""
         enqueued, clock = [], [100.0]
