@@ -10,7 +10,8 @@ YOLO-детектором и ставит тревогу (фото с рамка
      кадрами, поэтому подпись выбирается голосованием по всем подтверждениям.
      Тревогу запускает детекция не слабее min_confidence, а подтверждать её могут
      и более слабые детекции рядом (порог детектора) — гистерезис по уверенности;
-  2. общая пауза между тревогами (одна кошка не даст серию сообщений);
+  2. пауза между тревогами — общая для всех животных (одна кошка не даст серию
+     сообщений) и отдельная для людей. Люди и животные подтверждаются раздельно;
   3. фильтр статичных объектов — то, что «животное» стоит на одном месте дольше
      static_after_sec (пень, шина, камень), больше тревог не вызывает;
   4. опциональный детектор движения — сеть не запускается на статичной сцене,
@@ -132,11 +133,18 @@ def boxes_near(a: Sequence[float], b: Sequence[float], factor: float = 1.5) -> b
     return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5 <= factor * size
 
 
+def alert_group(class_name: str) -> str:
+    """Группа тревог класса: люди и животные подтверждаются и ставятся на паузу раздельно."""
+    return "person" if class_name == "person" else "animal"
+
+
 def format_animal_alert_text(detections: Sequence[Detection]) -> str:
     """Формирует подпись Telegram: кто найден, с какой уверенностью и на какой камере."""
     lines = [f"• {d.ru_name} {d.confidence:.2f} ({REGION_RU.get(d.region, d.region)})" for d in detections]
     names = ", ".join(dict.fromkeys(d.ru_name for d in detections))
-    return f"🐾 Обнаружено: {names}\n" + "\n".join(lines)
+    groups = {alert_group(d.class_name) for d in detections}
+    icon = "".join(i for g, i in (("animal", "🐾"), ("person", "🚶")) if g in groups)
+    return f"{icon} Обнаружено: {names}\n" + "\n".join(lines)
 
 
 class AnimalFrameMonitor:
@@ -156,6 +164,7 @@ class AnimalFrameMonitor:
         static_filter: StaticObjectFilter | None = None,
         min_confidence: float = 0.0,
         class_min_confidence: dict[str, float] | None = None,
+        class_regions: dict[str, set[str]] | None = None,
         photo_quality: int = 85,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
@@ -166,6 +175,8 @@ class AnimalFrameMonitor:
 
         min_confidence / class_min_confidence — порог детекции, запускающей тревогу;
         детекции слабее (но прошедшие порог детектора) только подтверждают соседей.
+        class_regions — в каких областях кадра учитывать класс, например
+        {"person": {"top"}}: людей на нижней камере уже обводит сама камера.
         """
         self._frame_provider = frame_provider
         self._alert_queue = alert_queue
@@ -179,13 +190,15 @@ class AnimalFrameMonitor:
         self._static_filter = static_filter
         self._min_confidence = float(min_confidence)
         self._class_min_confidence = dict(class_min_confidence or {})
+        self._class_regions = {k: set(v) for k, v in (class_regions or {}).items()}
         self._photo_quality = int(photo_quality)
         self._clock = clock
         self._sleeper = sleeper
         self._logger = logger or logging.getLogger(__name__)
         # История последних проверок: детекции каждой проверки (пусто — ничего или пропуск)
         self._history: deque[tuple[Detection, ...]] = deque(maxlen=self._confirm_window)
-        self._last_alert_at: float | None = None
+        # Время последней тревоги по группам (animal / person)
+        self._last_alert_at: dict[str, float] = {}
         self._last_frame_count: int | None = None
         self._last_detect_at: float | None = None
         self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "static_objects": 0, "alerts": 0}
@@ -233,14 +246,18 @@ class AnimalFrameMonitor:
         """
         Подтверждает детекцию по истории проверок.
 
-        Считает проверки окна, где рядом с det было любое животное. Если их не меньше
+        Считает проверки окна, где рядом с det был объект той же группы (животное или
+        человек). Если их не меньше
         confirm_hits — возвращает det с классом, набравшим наибольшую суммарную
         уверенность рядом (кошка 0.8 + собака 0.3 → кошка), иначе None.
         """
         votes: dict[str, float] = {}
         hits = 0
         for past in self._history:
-            near = [p for p in past if boxes_near(p.box, det.box)]
+            near = [
+                p for p in past
+                if alert_group(p.class_name) == alert_group(det.class_name) and boxes_near(p.box, det.box)
+            ]
             if near:
                 hits += 1
             for p in near:
@@ -271,6 +288,12 @@ class AnimalFrameMonitor:
         self._last_detect_at = now
         self.stats["inferences"] += 1
         detections = self._detector(image)
+        if self._class_regions:
+            # Класс учитывается только в разрешённых областях (люди — только верхняя камера)
+            detections = [
+                d for d in detections
+                if d.class_name not in self._class_regions or d.region in self._class_regions[d.class_name]
+            ]
         if self._static_filter is not None and detections:
             moving = self._static_filter.update(detections, now)
             self.stats["static_objects"] += len(detections) - len(moving)
@@ -286,9 +309,12 @@ class AnimalFrameMonitor:
             if d.confidence >= self._class_min_confidence.get(d.class_name, self._min_confidence)
         ]
         confirmed = [c for c in (self._confirm(d) for d in triggers) if c is not None]
+        # Пауза действует по группе: кошка не глушит тревогу о человеке и наоборот
+        confirmed = [
+            c for c in confirmed
+            if now - self._last_alert_at.get(alert_group(c.class_name), float("-inf")) >= self._alert_min_interval_sec
+        ]
         if not confirmed:
-            return False
-        if self._last_alert_at is not None and now - self._last_alert_at < self._alert_min_interval_sec:
             return False
 
         photo = draw_detections(image, confirmed)
@@ -298,7 +324,8 @@ class AnimalFrameMonitor:
         alert = TelegramAlert(text=format_animal_alert_text(confirmed), photo_bytes=encoded.tobytes())
         if self._alert_queue(alert) is False:
             return False
-        self._last_alert_at = now
+        for c in confirmed:
+            self._last_alert_at[alert_group(c.class_name)] = now
         self.stats["alerts"] += 1
         self._logger.info(f"Animal alert: {', '.join(d.class_name for d in confirmed)}")
         return True

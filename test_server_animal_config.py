@@ -33,6 +33,15 @@ class ServerAnimalConfigTests(unittest.TestCase):
         start.assert_called_once()
         self.assertIsInstance(monitor._detector.__self__, server.RemoteDetector)
 
+    def test_person_regions_add_person_class(self):
+        """PERSON_ALERT_REGIONS добавляет класс person и ограничивает его областями."""
+        with mock.patch.object(server, "ANIMAL_DETECTOR_URL", "http://127.0.0.1:1/detect"), \
+                mock.patch.object(server, "PERSON_ALERT_REGIONS", ["top"]), \
+                mock.patch.object(server.AnimalFrameMonitor, "start"):
+            monitor = server.start_animal_alerts(mock.Mock())
+        self.assertIn("person", monitor._detector.__self__.classes)
+        self.assertEqual(monitor._class_regions, {"person": {"top"}})
+
     def test_unknown_class_disables_detection(self):
         """Опечатка в ANIMAL_CLASSES выключает детекцию с предупреждением, а не роняет сервер."""
         with mock.patch.object(server, "ANIMAL_CLASSES", "cat,unicorn"):

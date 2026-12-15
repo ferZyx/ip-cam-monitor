@@ -88,6 +88,31 @@ class AnimalFrameMonitorTests(unittest.TestCase):
         self.assertFalse(monitor.run_once())
         self.assertTrue(monitor.run_once())
 
+    def test_person_only_in_allowed_region_and_own_cooldown(self):
+        """Человек учитывается только на верхней камере и не попадает под паузу кошки."""
+        enqueued, clock = [], [100.0]
+        person_top = Detection("person", 0.8, (500, 100, 560, 260), "top")
+        person_bottom = Detection("person", 0.9, (500, 1500, 560, 1660), "bottom")
+        monitor = make_monitor(
+            [[CAT, person_bottom], [CAT, person_bottom], [person_top], [person_top]],
+            clock, enqueued, class_regions={"person": {"top"}},
+        )
+        results = []
+        for _ in range(4):
+            results.append(monitor.run_once())
+            clock[0] += 1
+        self.assertEqual(results, [False, True, False, True])
+        self.assertNotIn("человек", enqueued[0].text)
+        self.assertTrue(enqueued[1].text.startswith("🚶 Обнаружено: человек"))
+
+    def test_person_does_not_confirm_animal(self):
+        """Человек и кошка в одном месте не подтверждают друг друга."""
+        enqueued, clock = [], [100.0]
+        person_here = Detection("person", 0.8, CAT.box, "top")
+        monitor = make_monitor([[person_here], [CAT]], clock, enqueued)
+        self.assertFalse(monitor.run_once())
+        self.assertFalse(monitor.run_once())
+
     def test_cooldown_is_shared_between_classes(self):
         """После тревоги о коте пауза действует на все классы, потом тревога снова возможна."""
         enqueued, clock = [], [100.0]
