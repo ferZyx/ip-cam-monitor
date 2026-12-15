@@ -50,6 +50,19 @@ def iter_frames(path: Path, every: int):
         proc.wait()
 
 
+def in_windows(path: Path, windows: list[str] | None) -> bool:
+    """Проверяет, что файл записи начинается внутри одного из окон 'YYYY-MM-DD_HH.MM-HH.MM'."""
+    if not windows:
+        return True
+    start = path.stem.split("-")[0][:5]  # HH.MM
+    for w in windows:
+        date, span = w.split("_")
+        lo, hi = span.split("-")
+        if path.parent.name == date and lo <= start < hi:
+            return True
+    return False
+
+
 def main() -> None:
     """Прогоняет все скачанные файлы через прод-модель с частотой ~1 кадр/с."""
     parser = argparse.ArgumentParser()
@@ -57,6 +70,8 @@ def main() -> None:
     parser.add_argument("--model", default=str(ROOT / "models" / "animals_hq.mlpackage"))
     parser.add_argument("--every", type=int, default=12)
     parser.add_argument("--wait", action="store_true", help="Ждать новые файлы, пока идёт скачивание")
+    parser.add_argument("--only", nargs="*", default=None,
+                        help="Окна 'YYYY-MM-DD_HH.MM-HH.MM': обрабатывать только файлы, начинающиеся внутри них")
     args = parser.parse_args()
 
     out_dir = OUT / "scan" / args.run
@@ -67,7 +82,7 @@ def main() -> None:
     started = time.time()
     while True:
         pending = [p for p in sorted((OUT / "sd_records").glob("*/*.h265"))
-                   if not (out_dir / f"{p.parent.name}_{p.stem}.jsonl").exists()]
+                   if not (out_dir / f"{p.parent.name}_{p.stem}.jsonl").exists() and in_windows(p, args.only)]
         if not pending:
             downloading = subprocess.run(["pgrep", "-f", "dvrip_download_day"], capture_output=True).returncode == 0
             if args.wait and downloading:
