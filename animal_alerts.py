@@ -7,7 +7,9 @@ YOLO-детектором и ставит тревогу (фото с рамка
      confirm_window проверок рядом с тем же местом (один случайный кадр и
      снежинки в ИК-подсветке, каждый раз в новом месте, тревогу не вызывают).
      Класс при подтверждении не важен: модель путает кошку с собакой между
-     кадрами, поэтому подпись выбирается голосованием по всем подтверждениям;
+     кадрами, поэтому подпись выбирается голосованием по всем подтверждениям.
+     Тревогу запускает детекция не слабее min_confidence, а подтверждать её могут
+     и более слабые детекции рядом (порог детектора) — гистерезис по уверенности;
   2. общая пауза между тревогами (одна кошка не даст серию сообщений);
   3. фильтр статичных объектов — то, что «животное» стоит на одном месте дольше
      static_after_sec (пень, шина, камень), больше тревог не вызывает;
@@ -152,12 +154,19 @@ class AnimalFrameMonitor:
         motion_gate: MotionGate | None = None,
         max_idle_sec: float = 15.0,
         static_filter: StaticObjectFilter | None = None,
+        min_confidence: float = 0.0,
+        class_min_confidence: dict[str, float] | None = None,
         photo_quality: int = 85,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         logger: logging.Logger | None = None,
     ):
-        """Создаёт монитор; detector — функция кадр → список Detection (уже отфильтрованных)."""
+        """
+        Создаёт монитор; detector — функция кадр → список Detection.
+
+        min_confidence / class_min_confidence — порог детекции, запускающей тревогу;
+        детекции слабее (но прошедшие порог детектора) только подтверждают соседей.
+        """
         self._frame_provider = frame_provider
         self._alert_queue = alert_queue
         self._detector = detector
@@ -168,6 +177,8 @@ class AnimalFrameMonitor:
         self._motion_gate = motion_gate
         self._max_idle_sec = float(max_idle_sec)
         self._static_filter = static_filter
+        self._min_confidence = float(min_confidence)
+        self._class_min_confidence = dict(class_min_confidence or {})
         self._photo_quality = int(photo_quality)
         self._clock = clock
         self._sleeper = sleeper
@@ -270,7 +281,11 @@ class AnimalFrameMonitor:
 
         # Подтверждение: животное рядом с тем же местом в confirm_hits из последних
         # confirm_window проверок (текущая проверка тоже считается)
-        confirmed = [c for c in (self._confirm(d) for d in detections) if c is not None]
+        triggers = [
+            d for d in detections
+            if d.confidence >= self._class_min_confidence.get(d.class_name, self._min_confidence)
+        ]
+        confirmed = [c for c in (self._confirm(d) for d in triggers) if c is not None]
         if not confirmed:
             return False
         if self._last_alert_at is not None and now - self._last_alert_at < self._alert_min_interval_sec:

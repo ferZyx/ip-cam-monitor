@@ -185,6 +185,8 @@ ANIMAL_MODEL_PATH = os.getenv("ANIMAL_MODEL_PATH", "models/animals.onnx").strip(
 ANIMAL_DETECTOR_URL = os.getenv("ANIMAL_DETECTOR_URL", "").strip()
 ANIMAL_CLASSES = os.getenv("ANIMAL_CLASSES", "").strip() or None
 ANIMAL_MIN_CONFIDENCE = _env_float("ANIMAL_MIN_CONFIDENCE", 0.25)
+# Порог слабых детекций, которые только подтверждают тревогу рядом (гистерезис)
+ANIMAL_SUPPORT_CONFIDENCE = _env_float("ANIMAL_SUPPORT_CONFIDENCE", 0.1)
 # Свои пороги для классов: "bird:0.35,dog:0.6"
 ANIMAL_CLASS_MIN_CONFIDENCE = os.getenv("ANIMAL_CLASS_MIN_CONFIDENCE", "").strip()
 # halves — детектировать верхнюю и нижнюю камеры отдельно (точнее), full — кадр целиком
@@ -1146,13 +1148,14 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
         return None
 
     class_thresholds = parse_class_thresholds(ANIMAL_CLASS_MIN_CONFIDENCE)
+    # Детектор отдаёт и слабые находки: они подтверждают тревогу, но не запускают её
+    detector_min_confidence = min([ANIMAL_SUPPORT_CONFIDENCE, ANIMAL_MIN_CONFIDENCE, *class_thresholds.values()])
     if ANIMAL_DETECTOR_URL:
         # Точная модель во внешнем нативном сервисе (GPU Mac), здесь только отправка кадра
         detector = RemoteDetector(
             ANIMAL_DETECTOR_URL,
             classes=classes,
-            min_confidence=ANIMAL_MIN_CONFIDENCE,
-            class_min_confidence=class_thresholds,
+            min_confidence=detector_min_confidence,
             logger=log,
         )
     else:
@@ -1160,8 +1163,7 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
             logger=log,
             model_path=ANIMAL_MODEL_PATH,
             classes=classes,
-            min_confidence=ANIMAL_MIN_CONFIDENCE,
-            class_min_confidence=class_thresholds,
+            min_confidence=detector_min_confidence,
             regions=ANIMAL_REGIONS,
             num_threads=ANIMAL_THREADS,
         )
@@ -1180,6 +1182,8 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
         motion_gate=motion_gate,
         max_idle_sec=ANIMAL_MAX_IDLE_SEC,
         static_filter=StaticObjectFilter(ANIMAL_STATIC_AFTER_SEC) if ANIMAL_STATIC_AFTER_SEC > 0 else None,
+        min_confidence=ANIMAL_MIN_CONFIDENCE,
+        class_min_confidence=class_thresholds,
         logger=log,
     )
     monitor.start()
@@ -1188,7 +1192,7 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
     log.info(
         "Animal alerts enabled "
         f"(model={ANIMAL_DETECTOR_URL or ANIMAL_MODEL_PATH}, input={detector.input_hw}, classes={','.join(classes)}, "
-        f"min_conf={ANIMAL_MIN_CONFIDENCE}, regions={ANIMAL_REGIONS}, check={ANIMAL_CHECK_INTERVAL_SEC}s, "
+        f"min_conf={ANIMAL_MIN_CONFIDENCE}/{ANIMAL_SUPPORT_CONFIDENCE}, regions={ANIMAL_REGIONS}, check={ANIMAL_CHECK_INTERVAL_SEC}s, "
         f"confirm={ANIMAL_CONFIRM_HITS}/{ANIMAL_CONFIRM_WINDOW}, motion_gate={ANIMAL_MOTION_GATE})"
     )
     return monitor

@@ -18,7 +18,9 @@ class ServerAnimalConfigTests(unittest.TestCase):
     def test_missing_model_does_not_break_server(self):
         """Без файла модели монитор не запускается, сервер работает дальше."""
         queue = mock.Mock()
-        with mock.patch.object(server, "ANIMAL_MODEL_PATH", "/nonexistent/model.onnx"):
+        # ANIMAL_DETECTOR_URL обнуляем: тест не должен зависеть от локального .env
+        with mock.patch.object(server, "ANIMAL_MODEL_PATH", "/nonexistent/model.onnx"), \
+                mock.patch.object(server, "ANIMAL_DETECTOR_URL", ""):
             self.assertIsNone(server.start_animal_alerts(queue))
 
     def test_remote_detector_is_used_when_url_set(self):

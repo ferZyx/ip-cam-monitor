@@ -135,7 +135,8 @@ Yellow-box Telegram alerts (опционально):
 - `ANIMAL_DETECTOR_URL` (пусто) — адрес нативного сервиса детекции, например `http://host.docker.internal:5051/detect`;
   пусто — лёгкая ONNX-модель на CPU в контейнере (заметно хуже ночью, см. ниже).
 - `ANIMAL_CLASSES` (пусто = `bird,cat,dog,horse,sheep,cow,bear`) — классы COCO через запятую; `person` тоже можно.
-- `ANIMAL_MIN_CONFIDENCE` (`0.25`) — порог уверенности (подобран по суточной записи вместе с подтверждением 2 из 3); `ANIMAL_CLASS_MIN_CONFIDENCE` — свои пороги, например `bird:0.35`.
+- `ANIMAL_MIN_CONFIDENCE` (`0.25`) — порог уверенности находки, запускающей тревогу (подобран по суточной записи)
+- `ANIMAL_SUPPORT_CONFIDENCE` (`0.1`) — более слабые находки рядом только подтверждают тревогу (гистерезис); `ANIMAL_CLASS_MIN_CONFIDENCE` — свои пороги, например `bird:0.35`.
 - `ANIMAL_REGIONS` (`halves`) — детектировать верхнюю и нижнюю камеры отдельно (`full` — кадр целиком, дешевле, но мелкие объекты хуже).
 - `ANIMAL_CHECK_INTERVAL_SEC` (`1`) — как часто проверять последний кадр.
 - `ANIMAL_CONFIRM_HITS` / `ANIMAL_CONFIRM_WINDOW` (`2` / `3`) — животное должно найтись в 2 из 3 последних проверок в том же месте

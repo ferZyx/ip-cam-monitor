@@ -78,6 +78,16 @@ class AnimalFrameMonitorTests(unittest.TestCase):
         self.assertFalse(monitor.run_once())
         self.assertTrue(monitor.run_once())
 
+    def test_weak_detections_support_but_do_not_trigger(self):
+        """Слабая находка рядом подтверждает сильную, но сама тревогу не запускает."""
+        enqueued, clock = [], [100.0]
+        weak = Detection("cat", 0.15, CAT.box, "top")
+        monitor = make_monitor([[weak], [weak], [weak], [CAT]], clock, enqueued, min_confidence=0.25)
+        self.assertFalse(monitor.run_once())
+        self.assertFalse(monitor.run_once())
+        self.assertFalse(monitor.run_once())
+        self.assertTrue(monitor.run_once())
+
     def test_cooldown_is_shared_between_classes(self):
         """После тревоги о коте пауза действует на все классы, потом тревога снова возможна."""
         enqueued, clock = [], [100.0]
