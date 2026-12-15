@@ -81,6 +81,17 @@ class StreamDownscaleTests(unittest.TestCase):
         out = build_stream_jpeg(jpeg, bgr, "full", 1920, 1080, 80, exact_size=(1920, 1080))
         self.assertEqual(_decode_shape(out), (1080, 1920))
 
+    def test_stream_resize_uses_fast_linear_interpolation(self):
+        """Оба пути уменьшения (вписывание и exact_size) идут через быстрый INTER_LINEAR."""
+        from unittest import mock
+
+        import server
+
+        for kwargs in ({}, {"exact_size": (1920, 1080)}):
+            with mock.patch.object(server.cv2, "resize", wraps=cv2.resize) as resize:
+                build_stream_jpeg(self.jpeg, self.bgr, "full", 1920, 1080, 80, **kwargs)
+            self.assertEqual(resize.call_args.kwargs["interpolation"], cv2.INTER_LINEAR)
+
     def test_parse_stream_size(self):
         """Разбор size=WxH: корректные значения, мусор и границы."""
         self.assertEqual(parse_stream_size("1920x1080"), (1920, 1080))

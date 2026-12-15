@@ -446,6 +446,13 @@ def parse_stream_size(value: str | None) -> tuple[int, int] | None:
     return width, height
 
 
+# Интерполяция для кадров /stream. INTER_LINEAR вместо INTER_AREA: на кадре
+# 2304x2592 -> 1920x1080 он в ~10 раз быстрее (0.8 мс против 7.7 мс, причём
+# INTER_AREA ещё и занимает пул потоков OpenCV), а отличие картинки на глаз
+# не видно (PSNR ~47 дБ). Это ~20% ядра CPU, пока открыт хотя бы один клиент.
+STREAM_RESIZE_INTERPOLATION = cv2.INTER_LINEAR
+
+
 def build_stream_jpeg(
     jpeg_bytes: bytes | None,
     bgr,
@@ -489,10 +496,8 @@ def build_stream_jpeg(
 
     if exact_size:
         # Растяжение под экран клиента (аналог object-fit: fill в браузере).
-        # При уменьшении площади — INTER_AREA, при увеличении — INTER_LINEAR.
         target_w, target_h = exact_size
-        interpolation = cv2.INTER_AREA if target_w * target_h < w * h else cv2.INTER_LINEAR
-        out = cv2.resize(out, (target_w, target_h), interpolation=interpolation)
+        out = cv2.resize(out, (target_w, target_h), interpolation=STREAM_RESIZE_INTERPOLATION)
         ok, encoded = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, quality])
         return encoded.tobytes() if ok else jpeg_bytes
 
@@ -504,8 +509,7 @@ def build_stream_jpeg(
         scale = min(scale, max_height / h)
     if scale < 1.0:
         new_size = (max(1, round(w * scale)), max(1, round(h * scale)))
-        # INTER_AREA — лучшее качество при уменьшении, без муара
-        out = cv2.resize(out, new_size, interpolation=cv2.INTER_AREA)
+        out = cv2.resize(out, new_size, interpolation=STREAM_RESIZE_INTERPOLATION)
 
     ok, encoded = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
