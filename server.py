@@ -66,11 +66,12 @@ except ModuleNotFoundError:
 
 try:
     # When running as `py server.py` inside `stream_viewer/`
-    from animal_alerts import AnimalFrameMonitor, MotionGate, StaticObjectFilter
+    from animal_alerts import AnimalFrameMonitor, GroupRules, MotionGate, StaticObjectFilter
     from animal_detector import RemoteDetector, load_detector_safely, parse_classes
 except ModuleNotFoundError:
     from stream_viewer.animal_alerts import (  # type: ignore
         AnimalFrameMonitor,
+        GroupRules,
         MotionGate,
         StaticObjectFilter,
     )
@@ -192,6 +193,12 @@ ANIMAL_SUPPORT_CONFIDENCE = _env_float("ANIMAL_SUPPORT_CONFIDENCE", 0.1)
 PERSON_ALERT_REGIONS = [
     r.strip().lower() for r in os.getenv("PERSON_ALERT_REGIONS", "").split(",") if r.strip()
 ]
+# Люди подтверждаются строже животных: полосы метели и вороны похожи на человека
+PERSON_MIN_CONFIDENCE = _env_float("PERSON_MIN_CONFIDENCE", 0.4)
+PERSON_CONFIRM_HITS = _env_int("PERSON_CONFIRM_HITS", 3)
+PERSON_CONFIRM_WINDOW = _env_int("PERSON_CONFIRM_WINDOW", 3)
+# Минимальная высота человека в долях высоты кадра одной камеры
+PERSON_MIN_HEIGHT = _env_float("PERSON_MIN_HEIGHT", 0.05)
 # Свои пороги для классов: "bird:0.35,dog:0.6"
 ANIMAL_CLASS_MIN_CONFIDENCE = os.getenv("ANIMAL_CLASS_MIN_CONFIDENCE", "").strip()
 # halves — детектировать верхнюю и нижнюю камеры отдельно (точнее), full — кадр целиком
@@ -207,6 +214,8 @@ ANIMAL_MOTION_MIN_CHANGED = _env_float("ANIMAL_MOTION_MIN_CHANGED", 0.001)
 ANIMAL_MAX_IDLE_SEC = _env_float("ANIMAL_MAX_IDLE_SEC", 15.0)
 # Детекция, не сдвигавшаяся дольше стольких секунд, — предмет сцены; 0 — фильтр выключен
 ANIMAL_STATIC_AFTER_SEC = _env_float("ANIMAL_STATIC_AFTER_SEC", 300.0)
+# Сколько помнить предмет сцены (шина, дрова) после последней находки на его месте
+ANIMAL_STATIC_MEMORY_SEC = _env_float("ANIMAL_STATIC_MEMORY_SEC", 86400.0)
 
 # RTSP stability
 # Сколько секунд без кадров ждать до переподключения. Камера по Wi-Fi иногда
@@ -1159,6 +1168,7 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
         return None
 
     class_thresholds = parse_class_thresholds(ANIMAL_CLASS_MIN_CONFIDENCE)
+    class_thresholds.setdefault("person", PERSON_MIN_CONFIDENCE)
     # Детектор отдаёт и слабые находки: они подтверждают тревогу, но не запускают её
     detector_min_confidence = min([ANIMAL_SUPPORT_CONFIDENCE, ANIMAL_MIN_CONFIDENCE, *class_thresholds.values()])
     if ANIMAL_DETECTOR_URL:
@@ -1192,9 +1202,17 @@ def start_animal_alerts(telegram_queue: RateLimitedTelegramQueue):
         alert_min_interval_sec=ANIMAL_ALERT_MIN_INTERVAL_SEC,
         motion_gate=motion_gate,
         max_idle_sec=ANIMAL_MAX_IDLE_SEC,
-        static_filter=StaticObjectFilter(ANIMAL_STATIC_AFTER_SEC) if ANIMAL_STATIC_AFTER_SEC > 0 else None,
+        static_filter=(
+            StaticObjectFilter(ANIMAL_STATIC_AFTER_SEC, memory_sec=ANIMAL_STATIC_MEMORY_SEC)
+            if ANIMAL_STATIC_AFTER_SEC > 0 else None
+        ),
         min_confidence=ANIMAL_MIN_CONFIDENCE,
         class_min_confidence=class_thresholds,
+        person_rules=GroupRules(
+            hits=max(1, PERSON_CONFIRM_HITS),
+            window=max(1, PERSON_CONFIRM_HITS, PERSON_CONFIRM_WINDOW),
+            min_height=PERSON_MIN_HEIGHT,
+        ),
         class_regions={"person": set(PERSON_ALERT_REGIONS)} if PERSON_ALERT_REGIONS else None,
         logger=log,
     )

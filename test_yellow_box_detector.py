@@ -132,6 +132,14 @@ class YellowBoxDetectorTests(unittest.TestCase):
 
         self.assertFalse(result["has_yellow_box"])
 
+    def test_rejects_small_sunlit_square(self):
+        """Не принимает мелкий жёлтый квадрат (доски крыльца на солнце), но берёт рамку от 35 px."""
+        small = draw_camera_box(make_scene(640, 720), (60, 440), (80, 465))
+        person = draw_camera_box(make_scene(640, 720), (60, 440), (80, 490))
+
+        self.assertFalse(detect_yellow_box_in_image(small)["has_yellow_box"])
+        self.assertTrue(detect_yellow_box_in_image(person)["has_yellow_box"])
+
     def test_rejects_rectangle_with_missing_side(self):
         """Не принимает фигуру, у которой нет одной из четырёх сторон."""
         image = make_scene()

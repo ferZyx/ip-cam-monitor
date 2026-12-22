@@ -11,10 +11,14 @@ YOLO-детектором и ставит тревогу (фото с рамка
      Тревогу запускает детекция не слабее min_confidence, а подтверждать её могут
      и более слабые детекции рядом (порог детектора) — гистерезис по уверенности;
   2. пауза между тревогами — общая для всех животных (одна кошка не даст серию
-     сообщений) и отдельная для людей. Люди и животные подтверждаются раздельно;
+     сообщений) и отдельная для людей. Люди и животные подтверждаются раздельно,
+     у людей свои, более строгие правила (GroupRules): метель и птицы похожи на людей;
   3. фильтр статичных объектов — то, что «животное» стоит на одном месте дольше
      static_after_sec (пень, шина, камень), больше тревог не вызывает;
-  4. опциональный детектор движения — сеть не запускается на статичной сцене,
+  4. «животное», совпавшее с жёлтой рамкой камеры, — это человек: о нём сообщает
+     монитор жёлтой рамки, поэтому тревога о животном не нужна. Рамка мигает, поэтому
+     человеком считается и находка там, где модель только что увереннее видела человека;
+  5. опциональный детектор движения — сеть не запускается на статичной сцене,
      что экономит CPU (раз в max_idle_sec проверка выполняется всё равно).
 """
 
@@ -24,6 +28,7 @@ import logging
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Callable, Sequence
 
 import cv2
@@ -32,11 +37,33 @@ import numpy as np
 try:
     from animal_detector import Detection, draw_detections, split_regions
     from yellow_box_alerts import FrameSnapshot, TelegramAlert, decode_jpeg
+    from yellow_box_detector import detect_yellow_box_in_image
 except ModuleNotFoundError:
     from stream_viewer.animal_detector import Detection, draw_detections, split_regions  # type: ignore
     from stream_viewer.yellow_box_alerts import FrameSnapshot, TelegramAlert, decode_jpeg  # type: ignore
+    from stream_viewer.yellow_box_detector import detect_yellow_box_in_image  # type: ignore
 
 REGION_RU = {"top": "верхняя камера", "bottom": "нижняя камера", "full": "кадр"}
+
+# Классы, названию которых можно верить. Медведем, коровой и т.п. модель называет
+# собак, кошек и людей, поэтому в тревоге такие находки — просто «животное».
+TRUSTED_CLASSES = frozenset({"person", "bird", "cat", "dog"})
+# Перекрытие с жёлтой рамкой камеры или с человеком, при котором «животное» — это он
+SAME_OBJECT_IOU = 0.5
+# За сколько последних проверок помнить людей для сравнения с «животными»
+RECENT_CHECKS = 5
+
+
+@dataclass(frozen=True)
+class GroupRules:
+    """Правила подтверждения группы: hits из window проверок и минимальная высота бокса.
+
+    min_height — доля высоты области (камеры); 0 — без ограничения.
+    """
+
+    hits: int
+    window: int
+    min_height: float = 0.0
 
 
 class MotionGate:
@@ -79,41 +106,55 @@ class StaticObjectFilter:
     """
     Отсеивает детекции, которые долго стоят на одном месте.
 
-    Каждая детекция сопоставляется с ранее виденным объектом того же класса по IoU.
-    Если объект не сдвигался дольше static_after_sec — это, скорее всего, предмет
-    сцены, который модель путает с животным; такие детекции не вызывают тревог.
-    Объект забывается, если его не видно дольше forget_after_sec.
+    Запоминает места (боксы), где что-то находили; класс не важен — шину модель зовёт
+    то птицей, то медведем. Два уровня памяти:
+      - место, где находка держится дольше static_after_sec, тревог не даёт, но после
+        перерыва forget_after_sec отсчёт начинается заново (кошка могла вернуться);
+      - место, где находка была хотя бы в static_minutes разных минутах, — предмет сцены
+        (шина, дрова): оно молчит, пока его не перестанут видеть на memory_sec.
     """
 
-    def __init__(self, static_after_sec: float = 300.0, forget_after_sec: float = 600.0, iou_threshold: float = 0.5):
+    def __init__(
+        self,
+        static_after_sec: float = 300.0,
+        forget_after_sec: float = 600.0,
+        iou_threshold: float = 0.5,
+        memory_sec: float = 86400.0,
+        static_minutes: int = 10,
+    ):
         """Создаёт пустой фильтр с порогами по времени и перекрытию."""
         self.static_after_sec = float(static_after_sec)
         self.forget_after_sec = float(forget_after_sec)
         self.iou_threshold = float(iou_threshold)
-        self._objects: list[dict] = []
+        self.memory_sec = max(float(memory_sec), self.forget_after_sec)
+        self.static_minutes = max(2, int(static_minutes))
+        self._places: list[dict] = []
+
+    def _keep(self, place: dict, now: float) -> bool:
+        """Решает, помнить ли место: увиденные в одну минуту (идущее животное) забываются быстро."""
+        limit = self.memory_sec if place["minutes"] > 1 else self.forget_after_sec
+        return now - place["last_seen"] <= limit
 
     def update(self, detections: Sequence[Detection], now: float) -> list[Detection]:
-        """Обновляет известные объекты и возвращает только нестатичные детекции."""
-        self._objects = [o for o in self._objects if now - o["last_seen"] <= self.forget_after_sec]
+        """Обновляет известные места и возвращает только нестатичные детекции."""
+        self._places = [p for p in self._places if self._keep(p, now)]
+        minute = int(now // 60)
         moving: list[Detection] = []
         for det in detections:
-            best, best_iou = None, 0.0
-            for obj in self._objects:
-                if obj["cls"] != det.class_name:
-                    continue
-                iou = box_iou(obj["box"], det.box)
-                if iou > best_iou:
-                    best, best_iou = obj, iou
-            if best is None or best_iou < self.iou_threshold:
-                best = {"cls": det.class_name, "box": det.box, "anchor": det.box, "first_seen": now}
-                self._objects.append(best)
-            best["box"] = det.box
-            best["last_seen"] = now
-            # Объект сдвинулся от места, где его впервые увидели, — отсчёт заново
-            if box_iou(best["anchor"], det.box) < self.iou_threshold:
-                best["anchor"] = det.box
-                best["first_seen"] = now
-            if now - best["first_seen"] < self.static_after_sec:
+            # Место не сдвигается вслед за объектом: ушедшее животное заводит новое,
+            # а прошедшая мимо шины кошка не сбивает память о шине
+            place = max(self._places, key=lambda p: box_iou(p["box"], det.box), default=None)
+            if place is None or box_iou(place["box"], det.box) < self.iou_threshold:
+                place = {"box": det.box, "first_seen": now, "last_seen": now, "minute": minute, "minutes": 1}
+                self._places.append(place)
+            permanent = place["minutes"] >= self.static_minutes
+            if not permanent and now - place["last_seen"] > self.forget_after_sec:
+                place["first_seen"] = now
+            place["last_seen"] = now
+            if place["minute"] != minute:
+                place["minute"] = minute
+                place["minutes"] += 1
+            if not permanent and now - place["first_seen"] < self.static_after_sec:
                 moving.append(det)
         return moving
 
@@ -136,6 +177,16 @@ def boxes_near(a: Sequence[float], b: Sequence[float], factor: float = 1.5) -> b
 def alert_group(class_name: str) -> str:
     """Группа тревог класса: люди и животные подтверждаются и ставятся на паузу раздельно."""
     return "person" if class_name == "person" else "animal"
+
+
+def public_class(class_name: str) -> str:
+    """Имя класса для тревоги: ненадёжные классы COCO показываются как «животное»."""
+    return class_name if class_name in TRUSTED_CLASSES else "animal"
+
+
+def inside_yellow_box(det: Detection, yellow_boxes: Sequence[Sequence[float]]) -> bool:
+    """True, если находка совпала с жёлтой рамкой [x, y, w, h], которой камера обводит человека."""
+    return any(box_iou(det.box, (x, y, x + w, y + h)) >= SAME_OBJECT_IOU for x, y, w, h in yellow_boxes)
 
 
 def format_animal_alert_text(detections: Sequence[Detection]) -> str:
@@ -165,6 +216,8 @@ class AnimalFrameMonitor:
         min_confidence: float = 0.0,
         class_min_confidence: dict[str, float] | None = None,
         class_regions: dict[str, set[str]] | None = None,
+        person_rules: GroupRules | None = None,
+        yellow_box_detector: Callable[[np.ndarray], dict] | None = detect_yellow_box_in_image,
         photo_quality: int = 85,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
@@ -177,13 +230,17 @@ class AnimalFrameMonitor:
         детекции слабее (но прошедшие порог детектора) только подтверждают соседей.
         class_regions — в каких областях кадра учитывать класс, например
         {"person": {"top"}}: людей на нижней камере уже обводит сама камера.
+        person_rules — свои правила подтверждения людей (по умолчанию как у животных);
+        yellow_box_detector — поиск жёлтой рамки камеры, None выключает эту проверку.
         """
         self._frame_provider = frame_provider
         self._alert_queue = alert_queue
         self._detector = detector
         self._check_interval_sec = max(0.1, float(check_interval_sec))
-        self._confirm_hits = max(1, int(confirm_hits))
-        self._confirm_window = max(self._confirm_hits, int(confirm_window))
+        hits = max(1, int(confirm_hits))
+        animal_rules = GroupRules(hits, max(hits, int(confirm_window)))
+        self._rules = {"animal": animal_rules, "person": person_rules or animal_rules}
+        self._yellow_box_detector = yellow_box_detector
         self._alert_min_interval_sec = max(0.0, float(alert_min_interval_sec))
         self._motion_gate = motion_gate
         self._max_idle_sec = float(max_idle_sec)
@@ -196,12 +253,18 @@ class AnimalFrameMonitor:
         self._sleeper = sleeper
         self._logger = logger or logging.getLogger(__name__)
         # История последних проверок: детекции каждой проверки (пусто — ничего или пропуск)
-        self._history: deque[tuple[Detection, ...]] = deque(maxlen=self._confirm_window)
+        self._history: deque[tuple[Detection, ...]] = deque(
+            maxlen=max(r.window for r in self._rules.values())
+        )
+        # Все находки последних проверок до отсева по областям: люди с нижней камеры
+        # тревог не дают, но помогают не принять человека за животное
+        self._recent: deque[tuple[Detection, ...]] = deque(maxlen=RECENT_CHECKS)
         # Время последней тревоги по группам (animal / person)
         self._last_alert_at: dict[str, float] = {}
         self._last_frame_count: int | None = None
         self._last_detect_at: float | None = None
-        self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "static_objects": 0, "alerts": 0}
+        self.stats = {"checks": 0, "inferences": 0, "skipped_static": 0, "static_objects": 0,
+                      "people_as_animals": 0, "alerts": 0}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -248,12 +311,13 @@ class AnimalFrameMonitor:
 
         Считает проверки окна, где рядом с det был объект той же группы (животное или
         человек). Если их не меньше
-        confirm_hits — возвращает det с классом, набравшим наибольшую суммарную
+        hits правил группы — возвращает det с классом, набравшим наибольшую суммарную
         уверенность рядом (кошка 0.8 + собака 0.3 → кошка), иначе None.
         """
+        rules = self._rules[alert_group(det.class_name)]
         votes: dict[str, float] = {}
         hits = 0
-        for past in self._history:
+        for past in list(self._history)[-rules.window:]:
             near = [
                 p for p in past
                 if alert_group(p.class_name) == alert_group(det.class_name) and boxes_near(p.box, det.box)
@@ -262,10 +326,36 @@ class AnimalFrameMonitor:
                 hits += 1
             for p in near:
                 votes[p.class_name] = votes.get(p.class_name, 0.0) + p.confidence
-        if hits < self._confirm_hits:
+        if hits < rules.hits:
             return None
         best = max(votes, key=votes.get) if votes else det.class_name
-        return Detection(best, det.confidence, det.box, det.region)
+        return Detection(public_class(best), det.confidence, det.box, det.region)
+
+    def _tall_enough(self, det: Detection, frame_height: int) -> bool:
+        """Проверяет минимальную высоту бокса: ворона вдали похожа на человека, но слишком мала."""
+        min_height = self._rules[alert_group(det.class_name)].min_height
+        region_height = frame_height if det.region == "full" else frame_height / 2
+        return det.box[3] - det.box[1] >= min_height * region_height
+
+    def _was_person(self, det: Detection) -> bool:
+        """True, если в последних проверках на месте det человек был виден увереннее животного."""
+        best = {"animal": det.confidence, "person": 0.0}
+        for past in self._recent:
+            for p in past:
+                if box_iou(p.box, det.box) >= SAME_OBJECT_IOU:
+                    group = alert_group(p.class_name)
+                    best[group] = max(best[group], p.confidence)
+        return best["person"] > best["animal"]
+
+    def _drop_people(self, image: np.ndarray, confirmed: list[Detection]) -> list[Detection]:
+        """Убирает «животных», которые на самом деле люди: по жёлтой рамке и недавним находкам."""
+        animals = [c for c in confirmed if alert_group(c.class_name) == "animal" and not self._was_person(c)]
+        if animals and self._yellow_box_detector is not None:
+            boxes = self._yellow_box_detector(image).get("boxes", [])
+            animals = [c for c in animals if not inside_yellow_box(c, boxes)]
+        kept = [c for c in confirmed if alert_group(c.class_name) == "person" or c in animals]
+        self.stats["people_as_animals"] += len(confirmed) - len(kept)
+        return kept
 
     def run_once(self) -> bool:
         """Проверяет один новый кадр; True, если тревога поставлена в очередь."""
@@ -287,7 +377,9 @@ class AnimalFrameMonitor:
 
         self._last_detect_at = now
         self.stats["inferences"] += 1
-        detections = self._detector(image)
+        # Рост проверяем сразу: мелкая «ворона-человек» не должна глушить тревогу о птице
+        detections = [d for d in self._detector(image) if self._tall_enough(d, image.shape[0])]
+        self._recent.append(tuple(detections))
         if self._class_regions:
             # Класс учитывается только в разрешённых областях (люди — только верхняя камера)
             detections = [
@@ -314,6 +406,9 @@ class AnimalFrameMonitor:
             c for c in confirmed
             if now - self._last_alert_at.get(alert_group(c.class_name), float("-inf")) >= self._alert_min_interval_sec
         ]
+        # Поиск рамки — только перед самой отправкой, чтобы не считать его каждую секунду
+        if confirmed:
+            confirmed = self._drop_people(image, confirmed)
         if not confirmed:
             return False
 

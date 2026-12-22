@@ -40,6 +40,7 @@ COCO_NAMES = [
 # Русские подписи для Telegram
 RU_NAMES = {
     "person": "человек",
+    "animal": "животное",
     "bird": "птица",
     "cat": "кошка",
     "dog": "собака",

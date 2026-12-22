@@ -26,6 +26,9 @@ MAX_LINE_HUE = 34
 MIN_LINE_SATURATION = 140
 # Минимальный размер короткой стороны рамки в пикселях кадра.
 MIN_BOX_SIDE = 12
+# Минимальная высота рамки на 640-кадре. Камера обводит людей: у реальных рамок высота
+# от 55 px, а освещённые солнцем доски крыльца дают «рамки» 13-14 px.
+MIN_BOX_HEIGHT = 35
 # Детектор откалиброван под кадр шириной 640 px (толщина линии рамки 1-2 px).
 # Более крупные кадры уменьшаются до этой ширины, координаты возвращаются в исходном масштабе.
 WORKING_WIDTH = 640
@@ -152,7 +155,7 @@ def score_rectangle_candidate(mask, hsv, rect):
     image_height, image_width = mask.shape[:2]
     if x < 0 or y < 0 or x + width > image_width or y + height > image_height:
         return 0.0
-    if min(width, height) < MIN_BOX_SIDE:
+    if min(width, height) < MIN_BOX_SIDE or height < MIN_BOX_HEIGHT:
         return 0.0
     if width * height > image_width * image_height * 0.5:
         return 0.0
