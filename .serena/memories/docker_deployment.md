@@ -1,3 +1,18 @@
+# Деплой на Mac mini
+
+## Сейчас: служба macOS, без Docker (с 2026-12-26)
+
+- Сервер — launchd-агент `com.ipcammonitor.server`, порт 5050. Установка и обновление:
+  `deploy/macos/install_server_service.sh` (`--no-start` — только подготовить файлы).
+- Копия кода, `.env` и модели — `~/Library/Application Support/ip-cam-server`; после правок скрипт запускать снова.
+- `ANIMAL_DETECTOR_URL=http://127.0.0.1:5051/detect` задаёт plist, он важнее `.env` (там адрес для контейнера).
+- Причина: виртуалка Docker Desktop держала ~4 ГБ ради одного контейнера; серверу нужно ~0,65 ГБ.
+- Лог: `~/Library/Logs/ip-cam-server.log`.
+- Откат: `launchctl bootout gui/$(id -u)/com.ipcammonitor.server`, открыть Docker Desktop, `docker start ip-cam-monitor`.
+  Одновременно не запускать: порт один, тревоги задвоятся.
+
+Ниже — описание Docker-варианта, он остался запасным.
+
 # Docker-деплой (с 2026-11-21)
 
 Схема: сервер работает в Docker на Mac mini (M4, Docker Desktop, linux/arm64),

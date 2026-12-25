@@ -24,6 +24,24 @@ start.bat
 
 - `http://localhost:5050`
 
+## Запуск службой macOS (Mac mini как сервер, без Docker)
+
+Сервер работает launchd-агентом `com.ipcammonitor.server`: стартует при входе в систему
+и перезапускается при падении. Docker Desktop не нужен, это экономит около 4 ГБ памяти.
+
+```bash
+deploy/macos/install_server_service.sh
+```
+
+- Код, `.env` и модель копируются в `~/Library/Application Support/ip-cam-server`: службам macOS закрыт
+  доступ к `~/Documents`. После правок кода или `.env` запусти скрипт снова.
+- Порт 5050 должен быть свободен: контейнер сначала останови (`docker stop ip-cam-monitor`).
+  Вместе они работать не должны, иначе тревоги в Telegram задвоятся.
+- Адрес детектора (`ANIMAL_DETECTOR_URL`) служба задаёт сама, значение из `.env` для неё не действует.
+- Лог: `~/Library/Logs/ip-cam-server.log`.
+- Перезапуск: `launchctl kickstart -k gui/$(id -u)/com.ipcammonitor.server`.
+- Остановка: `launchctl bootout gui/$(id -u)/com.ipcammonitor.server`.
+
 ## Запуск в Docker (Mac mini как сервер)
 
 Вся тяжёлая работа (RTSP-декодирование, JPEG, детектор, Telegram) идёт в контейнере
