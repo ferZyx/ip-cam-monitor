@@ -222,6 +222,8 @@ ANIMAL_STATIC_MEMORY_SEC = _env_float("ANIMAL_STATIC_MEMORY_SEC", 86400.0)
 # полностью замолкает; при 15 с картинка пропадала ~20 с, при 5 с — ~10 с.
 # Обычные паузы камеры — до ~2.5 с, поэтому 5 с не даёт ложных переподключений.
 RTSP_NO_FRAME_TIMEOUT_SEC = _env_int("RTSP_NO_FRAME_TIMEOUT_SEC", 5)
+# Потоков декодера видео: 1 хватает для одной камеры, больше — заметный расход памяти.
+RTSP_DECODE_THREADS = max(1, _env_int("RTSP_DECODE_THREADS", 1))
 # Как часто (сек) в деградированном режиме (RTSP sub / DVRIP snapshot, 640x720)
 # пробовать вернуться на RTSP main. 0 — не пробовать.
 RTSP_MAIN_RETRY_SEC = _env_int("RTSP_MAIN_RETRY_SEC", 60)
@@ -650,7 +652,7 @@ RTSP_OPEN_TIMEOUT_MSEC = 15000  # Таймаут открытия RTSP-пото�
 
 def build_capture_params(read_timeout_sec: int = RTSP_NO_FRAME_TIMEOUT_SEC) -> list[int]:
     """
-    Параметры открытия cv2.VideoCapture: таймауты открытия и чтения кадра.
+    Параметры открытия cv2.VideoCapture: таймауты и число потоков декодера.
 
     Бэкенд FFmpeg принимает таймауты только при открытии — cap.set() после
     открытия игнорируется, и чтение висит до 30 с по умолчанию OpenCV.
@@ -661,6 +663,9 @@ def build_capture_params(read_timeout_sec: int = RTSP_NO_FRAME_TIMEOUT_SEC) -> l
     return [
         cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, RTSP_OPEN_TIMEOUT_MSEC,
         cv2.CAP_PROP_READ_TIMEOUT_MSEC, read_timeout_msec,
+        # По умолчанию потоков столько же, сколько ядер, и каждый держит свои кадры 2304x2592:
+        # на M4 это 580 МБ против 161 МБ с одним потоком при той же частоте кадров.
+        cv2.CAP_PROP_N_THREADS, RTSP_DECODE_THREADS,
     ]
 
 

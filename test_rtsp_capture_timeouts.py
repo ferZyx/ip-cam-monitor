@@ -22,6 +22,13 @@ class RtspCaptureTimeoutTests(unittest.TestCase):
         pairs = dict(zip(params[::2], params[1::2]))
         self.assertEqual(pairs[cv2.CAP_PROP_READ_TIMEOUT_MSEC], 1000)
 
+    def test_decoder_threads_are_limited(self):
+        """Число потоков декодера задано явно: по умолчанию их по числу ядер, и память растёт в разы."""
+        params = server.build_capture_params(5)
+        pairs = dict(zip(params[::2], params[1::2]))
+        self.assertEqual(pairs[cv2.CAP_PROP_N_THREADS], server.RTSP_DECODE_THREADS)
+        self.assertGreaterEqual(server.RTSP_DECODE_THREADS, 1)
+
     def test_try_rtsp_passes_params_to_constructor(self):
         """try_rtsp открывает VideoCapture сразу с таймаутами (cap.set после открытия не работает)."""
         fake_cap = mock.Mock()

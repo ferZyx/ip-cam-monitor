@@ -6,7 +6,9 @@
   `deploy/macos/install_server_service.sh` (`--no-start` — только подготовить файлы).
 - Копия кода, `.env` и модели — `~/Library/Application Support/ip-cam-server`; после правок скрипт запускать снова.
 - `ANIMAL_DETECTOR_URL=http://127.0.0.1:5051/detect` задаёт plist, он важнее `.env` (там адрес для контейнера).
-- Причина: виртуалка Docker Desktop держала ~4 ГБ ради одного контейнера; серверу нужно ~0,65 ГБ.
+- Причина: виртуалка Docker Desktop держала ~4 ГБ ради одного контейнера; сервер занимал ~0,65 ГБ.
+- Память: декодер ограничен одним потоком (`RTSP_DECODE_THREADS`, `build_capture_params` в `server.py`). Через
+  `OPENCV_FFMPEG_CAPTURE_OPTIONS` (`threads;1`) ограничение не действует, нужен именно `CAP_PROP_N_THREADS`.
 - Лог: `~/Library/Logs/ip-cam-server.log`.
 - Откат: `launchctl bootout gui/$(id -u)/com.ipcammonitor.server`, открыть Docker Desktop, `docker start ip-cam-monitor`.
   Одновременно не запускать: порт один, тревоги задвоятся.
